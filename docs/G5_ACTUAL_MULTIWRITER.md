@@ -98,6 +98,19 @@ python -m pytest --noconftest -o addopts='' \
   tests/test_g5_actual_multiwriter_blockers.py tests/test_g5_docker_writer_fence.py
 ```
 
+### Resultado observado
+
+- Checkout ejecutado: `155123b65b8af9420c3bd1f022a2692f1e5dc347`, descendiente
+  de la base sincronizada `dd7fbb2d3f47d4864afecdcefda22678c655fd93`.
+- Imagen construida desde ese commit:
+  `sha256:b581e4f9b4a38ee5b73032d047aa953dbf46c368cac5e4b97be11040ee0c83c8`.
+- Snapshot verificado:
+  `bee6e5a4a3f71a43e1ab353bf02ad550c7bca6b7e88146987ba127b29c197985`.
+  La ejecución terminó en PREPARED con estado de salida 0 y eliminó el
+  fixture; no se conservó el archivo y no se ejecutó rollback de la fuente.
+- Las cuatro suites focalizadas anteriores dieron **49 passed** en la imagen
+  backend. CodeQL para Python no reportó alertas.
+
 ## Interfaz necesaria para continuar
 
 Un adaptador nuevo y revisado debe conservar un inventario inmutable por ID
