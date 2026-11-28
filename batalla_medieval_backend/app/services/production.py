@@ -1,7 +1,10 @@
+import sqlite3
+import time
 from datetime import timezone
 from typing import Dict
 
 from sqlalchemy import update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from .. import models
@@ -188,9 +191,10 @@ def _commit_recalculation_safely(
 ):
     """Commit a lazy production tick without allowing stale-read lost updates.
 
-    PostgreSQL serializes on ``FOR UPDATE``. SQLite ignores that clause, and a
-    browser can have overlapping GET requests that loaded the city before an
-    economic POST committed. The compare-and-swap predicate below additionally
+    PostgreSQL serializes on ``FOR UPDATE``. SQLite ignores that clause, so a
+    no-op write reserves its writer lock before loading the balances. A browser
+    can have overlapping GET requests that loaded the city before an economic
+    POST committed. The compare-and-swap predicate below additionally
     verifies every resource balance, loyalty and ``last_production`` observed by
     the tick. If another transaction pays a cost or otherwise advances the city,
     the stale UPDATE affects zero rows, is rolled back, reloads the latest state
@@ -198,64 +202,95 @@ def _commit_recalculation_safely(
     """
 
     city_id = city.id
-    for _ in range(_RECALCULATION_RETRIES):
-        locked_city = lock_city_for_update(db, city_id)
-        if getattr(getattr(locked_city, "world", None), "lifecycle_status", "open") != "open":
-            gains = {resource: 0.0 for resource in PRODUCTION_RATES}
-            db.commit()
-            return (locked_city, gains) if return_gains else locked_city
+    sqlite = db.get_bind().dialect.name == "sqlite"
+    for attempt in range(_RECALCULATION_RETRIES):
+        try:
+            if sqlite:
+                with db.no_autoflush:
+                    db.execute(
+                        update(models.City)
+                        .where(models.City.id == city_id)
+                        .values(id=models.City.id)
+                        .execution_options(synchronize_session=False)
+                    )
+            result = _commit_recalculation_attempt(db, city_id)
+        except OperationalError as error:
+            code = getattr(error.orig, "sqlite_errorcode", None)
+            if not sqlite or code is None or code & 0xFF != sqlite3.SQLITE_BUSY:
+                raise
+            db.rollback()
+            db.expire_all()
+            if attempt + 1 == _RECALCULATION_RETRIES:
+                raise
+            time.sleep(0.01 * (attempt + 1))
+            continue
 
-        baseline_resources = {
-            resource: float(getattr(locked_city, resource))
-            for resource in PRODUCTION_RATES
-        }
-        baseline_loyalty = float(locked_city.loyalty)
-        baseline_last_production = locked_city.last_production
-        now = utc_now()
-        new_resources, gains, new_loyalty, elapsed_hours = _calculate_recalculation(
-            db, locked_city, now
-        )
-
-        if elapsed_hours == 0:
-            db.commit()
+        if result is not None:
+            locked_city, gains, record_gains = result
             db.refresh(locked_city)
-            return (locked_city, gains) if return_gains else locked_city
-
-        conditions = [
-            models.City.id == city_id,
-            models.City.loyalty == baseline_loyalty,
-            _same_timestamp_condition(
-                models.City.last_production, baseline_last_production
-            ),
-        ]
-        conditions.extend(
-            getattr(models.City, resource) == baseline_resources[resource]
-            for resource in PRODUCTION_RATES
-        )
-        values = {
-            **new_resources,
-            "loyalty": new_loyalty,
-            "last_production": now,
-        }
-
-        with db.no_autoflush:
-            result = db.execute(
-                update(models.City)
-                .where(*conditions)
-                .values(**values)
-                .execution_options(synchronize_session=False)
-            )
-
-        if result.rowcount == 1:
-            db.commit()
-            db.refresh(locked_city)
-            record_resource_gains(db, locked_city, gains)
+            if record_gains:
+                record_resource_gains(db, locked_city, gains)
             return (locked_city, gains) if return_gains else locked_city
 
         db.rollback()
         db.expire_all()
 
     raise RuntimeError("Could not recalculate city resources after concurrent updates")
+
+
+def _commit_recalculation_attempt(db: Session, city_id: int):
+    """Perform one locked production attempt; return None on a CAS conflict."""
+
+    locked_city = lock_city_for_update(db, city_id)
+    if getattr(getattr(locked_city, "world", None), "lifecycle_status", "open") != "open":
+        gains = {resource: 0.0 for resource in PRODUCTION_RATES}
+        db.commit()
+        return locked_city, gains, False
+
+    baseline_resources = {
+        resource: float(getattr(locked_city, resource))
+        for resource in PRODUCTION_RATES
+    }
+    baseline_loyalty = float(locked_city.loyalty)
+    baseline_last_production = locked_city.last_production
+    now = utc_now()
+    new_resources, gains, new_loyalty, elapsed_hours = _calculate_recalculation(
+        db, locked_city, now
+    )
+
+    if elapsed_hours == 0:
+        db.commit()
+        return locked_city, gains, False
+
+    conditions = [
+        models.City.id == city_id,
+        models.City.loyalty == baseline_loyalty,
+        _same_timestamp_condition(
+            models.City.last_production, baseline_last_production
+        ),
+    ]
+    conditions.extend(
+        getattr(models.City, resource) == baseline_resources[resource]
+        for resource in PRODUCTION_RATES
+    )
+    values = {
+        **new_resources,
+        "loyalty": new_loyalty,
+        "last_production": now,
+    }
+
+    with db.no_autoflush:
+        result = db.execute(
+            update(models.City)
+            .where(*conditions)
+            .values(**values)
+            .execution_options(synchronize_session=False)
+        )
+
+    if result.rowcount == 1:
+        db.commit()
+        return locked_city, gains, True
+    return None
 
 
 def recalculate_resources(
