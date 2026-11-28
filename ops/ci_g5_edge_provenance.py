@@ -146,7 +146,10 @@ def connect(token_value):
         )
         response = bytearray()
         while b"\r\n\r\n" not in response:
-            response.extend(conn.recv(1))
+            chunk = conn.recv(1)
+            if not chunk:
+                raise RuntimeError("truncated WebSocket handshake")
+            response.extend(chunk)
             if len(response) > 16384:
                 raise RuntimeError("oversized WebSocket handshake")
         headers = bytes(response).split(b"\r\n\r\n", 1)[0]
@@ -155,7 +158,15 @@ def connect(token_value):
         expected = base64.b64encode(
             hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
         )
-        assert b"Sec-WebSocket-Accept: " + expected.lower() in headers.lower(), headers
+        values = []
+        for line in headers.split(b"\r\n")[1:]:
+            name, separator, value = line.partition(b":")
+            if not separator:
+                raise RuntimeError("malformed WebSocket handshake header")
+            if name.lower() == b"sec-websocket-accept":
+                values.append(value.strip(b" \t"))
+        if values != [expected]:
+            raise RuntimeError("invalid WebSocket acceptance header")
         opcode, packet = recv_frame(conn)
         assert opcode == 1 and packet.startswith(b"0{"), packet
         send_text(conn, "40" + json.dumps({"token": token_value}, separators=(",", ":")))

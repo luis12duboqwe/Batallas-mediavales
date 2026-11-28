@@ -451,3 +451,72 @@ def test_legacy_observation_is_never_configuration_or_bypass_proof():
     assert observation["status"] == "inconclusive"
     assert observation["proves_loaded_configuration"] is False
     assert observation["proves_absence_of_bypass"] is False
+
+
+@pytest.mark.parametrize("name", [b"Sec-WebSocket-Accept", b"sec-websocket-accept", b"SEC-WEBSOCKET-ACCEPT"])
+def test_socket_io_probe_accepts_case_insensitive_header_name(name):
+    assert _run_socket_handshake(
+        name + b": s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+    ) == ("joined", {"room": "user_1"})
+
+
+@pytest.mark.parametrize("headers", [
+    b"Sec-WebSocket-Accept: s3pplmbitxaq9kygzzhzrbk+xoo=\r\n",
+    b"X-Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+    b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=extra\r\n",
+    b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+    b"sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+    b"Upgrade: websocket\r\n",
+])
+def test_socket_io_probe_rejects_invalid_acceptance(headers):
+    with pytest.raises(RuntimeError, match="invalid WebSocket acceptance header"):
+        _run_socket_handshake(headers)
+
+
+def test_socket_io_probe_rejects_truncated_handshake():
+    with pytest.raises(RuntimeError, match="truncated WebSocket handshake"):
+        _run_socket_handshake(b"Sec-WebSocket-Accept: partial", terminate=False)
+
+
+def _run_socket_handshake(headers, *, terminate=True):
+    # Execute the actual embedded probe function, not a duplicate implementation.
+    import ast
+    import base64
+    import hashlib
+    import io
+    import json
+    from types import SimpleNamespace
+
+    response = io.BytesIO(b"HTTP/1.1 101 Switching Protocols\r\n" + headers
+                          + (b"\r\n" if terminate else b""))
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def settimeout(self, timeout):
+            pass
+
+        def sendall(self, data):
+            assert data.startswith(b"GET /socket.io/")
+
+        def recv(self, count):
+            return response.read(count)
+
+    frames = iter([(1, b'0{}'), (1, b'40{"sid":"fixture"}'),
+                   (1, b'42["joined",{"room":"user_1"}]')])
+    scope = {
+        "socket": SimpleNamespace(create_connection=lambda *a, **kw: Connection()),
+        "base64": base64, "hashlib": hashlib, "json": json,
+        "recv_frame": lambda conn: next(frames),
+        "send_text": lambda conn, value: None,
+        "token": "fixture",
+    }
+    tree = ast.parse(_SOCKET_IO_PROBE)
+    function = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "connect")
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "<socket probe>", "exec"), scope)
+    return scope["connect"]("fixture")
