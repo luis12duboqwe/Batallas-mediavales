@@ -1,13 +1,18 @@
-# G5 multiwriter lifecycle: trabajo independiente y bloqueo de integración
+# G5 multiwriter lifecycle: base de integración y trabajo pendiente
 
 **NO-GO.** No se certifica #174, G5, RPO ni recuperación de producción.
-Este cambio contiene pruebas de contrato locales, no un ensayo integral ni
-un adaptador operativo. No se han ejecutado writers, migraciones, restores
-PG15 ni contenedores para este cambio.
+Las pruebas de contrato locales no son un ensayo integral ni un adaptador
+operativo. La evidencia de los componentes separados no demuestra el ciclo
+multiwriter en la misma base.
 
 ## Base y dependencias
 
-- Base de trabajo: `2e343deb69b9cb03a3184f3c58b93c4e71939750`.
+- Base original: `2e343deb69b9cb03a3184f3c58b93c4e71939750`.
+- Base de integración del PR:
+  `5578f6f05134eb4e7c2385790e7973b24535c81a`
+  (`integration/g5-multiwriter-lifecycle-20261128`). Contiene ambos
+  componentes y sus gates de CI. Esta base es solo de laboratorio: **no
+  fusionar este PR directamente a main**.
 - #239: `6b69ad4e49bf7d63fff512c37cdf5ae5125a0eab`, padre inmediato
   `1821d9d8eb7aaff5eab30520a70e0eaabf289213`. Su historia incluye la base.
   El [job 141143220757](https://github.com/luis12duboqwe/Batallas-mediavales/actions/runs/46197908222/job/141143220757)
@@ -17,8 +22,8 @@ PG15 ni contenedores para este cambio.
   `495020a6cc9b57b8e9be046774b497ba9fac35c6`. Su historia incluye la base.
   Sus checks de G5 estaban en curso al revisar el cambio; no se atribuye
   ningún resultado a este SHA sin evidencia posterior.
-- Ambas ramas siguen abiertas e independientes. No se han fusionado en esta
-  rama, ni se ha creado o ejecutado una rama de integración temporal.
+- Los componentes están disponibles en la base de integración; disponer de
+  ambos no significa que sus fixtures estén conectados a una misma fuente.
 
 ## Pruebas realizadas
 
@@ -38,21 +43,70 @@ de una mutación simulada: se comprueba que no se declara recuperación ni
 se reabre, no que la mutación haya sido revertida. Ninguna prueba acredita
 exclusión real, durabilidad de datos PG15, imágenes o recibos Docker.
 
+`ops/ci_g5_multiwriter_lifecycle.py` aporta `PinnedBackup`, una pieza
+independiente que mantiene un duplicado del FD de captura y comprueba su
+identidad, checksum y coincidencia con el FD y la identidad del ciclo. No
+ejecuta un fixture ni sustituye las verificaciones de fase, lock y ruta de
+`CutoverStore`; tampoco acredita que dos fixtures compartan base o barreras.
+Sus pruebas son locales y no constituyen una restauración PG15.
+También contiene una comprobación puntual de identidad de fuente con
+miembros de red múltiples: contenedor, red, volumen, instancia PG y OID
+de base. Se apoya en el drenaje de #239 antes y después de la observación;
+no demuestra exclusión continua ni conecta el restore de #241.
+Las suites focalizadas del componente y sus dependencias existentes
+completaron 115 pruebas y 6 subtests:
+
+```sh
+python -m pytest -q -o addopts= --noconftest \
+  tests/test_g5_multiwriter_lifecycle_adapter.py \
+  tests/test_g5_multiwriter_lifecycle.py \
+  tests/test_g5_verified_restore_bridge.py \
+  tests/test_g5_actual_multiwriter_guards.py \
+  tests/test_g5_actual_multiwriter_receipt.py \
+  tests/test_g5_actual_multiwriter_blockers.py
+```
+
+Como control separado, en el checkout
+`e1bfa71befc50bf7ee20e61cf10d65f5ac961013`, GitHub-hosted y Docker
+local desechable, se ejecutó el fixture existente
+`python3 -m ops.ci_g5_verified_restore_bridge --scenario synthetic`:
+`exact_restore_verified`, escritores cerrados y hash de catálogo de fuente
+y restauración
+`57f603f14e1104f34bf0fbd45e96e90bd949a46ffc0a18e457184c4efc3bfec3`.
+Es únicamente evidencia del fixture sintético del puente, **no** de
+multiwriter, job en vuelo, ni restauración de la base del fixture #239.
+En el mismo checkout se ejecutaron también los escenarios existentes
+`restore-failure` (`restore_failed_candidate_retained`) y `drift`
+(`drift_refused_without_mutation`); ambos reportaron escritores cerrados y
+sin autorización de producción. Son igualmente controles separados.
+El escenario `historical` del mismo puente terminó cerrado con
+`historical_exact_catalog_barrier_pending`: hash fuente
+`24a00c2ca867737a84cfa8a284ac43030bde5e5f0a963d782a99d51a3e687ad7`,
+hash restaurado
+`ad45e17214b16dc1d0afe6a8260c43f51570391c54470756c6c2a7e98e14a5bb`.
+Esta discrepancia no se sustituye por igualdad entre testigos ni autoriza
+relajar el gate exacto.
+
 ## Bloqueos para el ensayo conjunto
 
-1. El snapshot de #239 y el restore de #241 proceden de fixtures distintos.
+1. Los fixtures disponibles aún son distintos.
    `Preparation.capture_snapshot` de #239 no conserva el FD ni la huella
    que exige `FixtureRestorePort` de #241. Componer ambos requiere un
    adaptador de laboratorio que conserve **el mismo** archivo, FD, base,
    volumen, roles e identidad durante preparación, migración y restore, y
    combine las comprobaciones continuas de ambos sin reabrir por nombre.
-   Un testigo restaurado separado no es restauración de la fuente.
+   El primero usa `game_migration_ci`, el segundo `g5_full_schema`; además
+   el verificador de identidad del segundo exige una red con el contenedor
+   de base como único miembro. No se deben omitir estas guardas para poder
+   combinar los fixtures. Un testigo separado no es restauración de fuente.
 2. El lock consultivo del scheduler usa una conexión distinta de la sesión
    ORM del job. Observar solo ese lock o dos procesos worker no prueba que
    haya una transacción del job en curso. Falta instrumentar una espera
    determinista del job real y correlacionar sesión, locks, cierre de acceso
    y resultado confirmado o rollback antes del snapshot, sin reemplazar el
-   job con SQL de aplicación directo.
+   job con SQL de aplicación directo. El fence SQL existente termina las
+   sesiones activas, por lo que este camino necesita comprobar explícitamente
+   el rollback del job y conservar toda escritura ya confirmada.
 3. Falta el camino de commit con candidato verificado en solo lectura,
    publicación durable y recibo exacto multi-réplica antes de reabrir;
    también faltan escritura posterior y rechazo de restore anterior con
@@ -66,7 +120,6 @@ exclusión real, durabilidad de datos PG15, imágenes o recibos Docker.
    `RECOVERY_REQUIRED` y sin reapertura. También faltan límites de tiempo,
    aislamiento y limpieza por ID, logs y SHA del ensayo conjunto.
 
-Tras la revisión de las dependencias, el mantenedor deberá combinar sus
-commits exactos en una rama temporal separada y ejecutar allí el ensayo
-únicamente en Docker local desechable de GitHub-hosted CI. Sin esa evidencia
-no hay resultado integral PASS ni autorización de activación.
+El ensayo conjunto debe ejecutarse únicamente sobre la base de integración,
+en Docker local desechable de GitHub-hosted CI. Sin esa evidencia no hay
+resultado integral PASS ni autorización de activación.
