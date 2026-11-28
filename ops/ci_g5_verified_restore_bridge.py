@@ -28,6 +28,16 @@ def catalog_hash(fixture):
         "--schema-only", "--no-owner", "--no-privileges").decode("utf-8"))
 
 
+def build_historical_image(sha):
+    require(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha),
+            "checkout identity unavailable")
+    archive = command(["git", "-C", str(ROOT), "archive", "--format=tar",
+                       sha + ":batalla_medieval_backend"]).stdout
+    image = docker(["build", "--quiet", "-"], input=archive, timeout=900).stdout.decode().strip()
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "fixture image build failed")
+    return image
+
+
 class FixtureRestorePort:
     """Single-use bridge for the exclusively owned, disconnected CI fixture."""
 
@@ -302,11 +312,7 @@ def main(argv=None):
         require(re.fullmatch(r"[0-9a-f]{40}", sha), "checkout identity unavailable")
         image = None
         if args.scenario == "historical":
-            tag = "bm-g5-full-schema-head:" + sha
-            row = _single(docker(["image", "inspect", tag]).stdout)
-            image = row.get("Id")
-            require(isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image)
-                    and tag in (row.get("RepoTags") or []), "exact CI-built image missing")
+            image = build_historical_image(sha)
         with tempfile.TemporaryDirectory(prefix="bm-g5-verified-") as directory:
             result = run_case(image, Path(directory), args.scenario)
         print(json.dumps(result | {"head": sha}, sort_keys=True))

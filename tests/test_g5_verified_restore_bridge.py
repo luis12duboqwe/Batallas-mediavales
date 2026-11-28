@@ -193,3 +193,22 @@ def test_fingerprint_uses_observer_dump_options(monkeypatch):
     fixture = type("Dump", (), {"dump": lambda _, *args: calls.append(args) or b"schema"})()
     assert bridge.catalog_hash(fixture) == bridge._schema_fingerprint("schema")
     assert calls == [("--schema-only", "--no-owner", "--no-privileges")]
+
+
+def test_historical_image_built_from_exact_git_tree(monkeypatch):
+    calls = []
+    image = "sha256:" + "f" * 64
+
+    def command(args, **kwargs):
+        calls.append(args)
+        return type("Result", (), {"stdout": b"git archive"})()
+
+    def docker(args, **kwargs):
+        assert args == ["build", "--quiet", "-"]
+        assert kwargs["input"] == b"git archive"
+        return type("Result", (), {"stdout": image.encode()})()
+
+    monkeypatch.setattr(bridge, "command", command)
+    monkeypatch.setattr(bridge, "docker", docker)
+    assert bridge.build_historical_image("a" * 40) == image
+    assert calls[0][-2:] == ["--format=tar", "a" * 40 + ":batalla_medieval_backend"]

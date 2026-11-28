@@ -33,12 +33,11 @@ posible reemplazo.
 ## Ejecución
 
 Requiere `CI=true`, `GITHUB_ACTIONS=true`, `RUNNER_ENVIRONMENT=github-hosted`,
-Docker en `/var/run/docker.sock` y la imagen `postgres:15-alpine`. Para el
-caso histórico, construir primero la imagen local del checkout exacto:
+Docker en `/var/run/docker.sock` y la imagen `postgres:15-alpine`. El caso
+histórico construye su imagen local desde el árbol Git del SHA exacto, sin
+utilizar una etiqueta preexistente ni archivos no confirmados:
 
 ```sh
-docker --host unix:///var/run/docker.sock build \
-  -t "bm-g5-full-schema-head:$(git rev-parse HEAD)" batalla_medieval_backend
 python -m ops.ci_g5_verified_restore_bridge --scenario synthetic
 python -m ops.ci_g5_verified_restore_bridge --scenario restore-failure
 python -m ops.ci_g5_verified_restore_bridge --scenario drift
@@ -72,7 +71,9 @@ de este laboratorio en el árbol de trabajo y PG15 desechable:
   distinto del restaurado
   `ad45e17214b16dc1d0afe6a8260c43f51570391c54470756c6c2a7e98e14a5bb`.
   La barrera de equivalencia histórica sigue pendiente de #236.
-* 94 pruebas focalizadas aprobadas, incluidas las pruebas preexistentes del
+  La repetición construida desde `git archive` del commit
+  `2df80b08b14566432d739bea9a02072bb7818173` produjo los mismos hashes.
+* 95 pruebas focalizadas aprobadas, incluidas las pruebas preexistentes del
   ciclo y los guards del fixture.
 
 Los hashes son evidencia de esta ejecución y pueden variar con versiones de
