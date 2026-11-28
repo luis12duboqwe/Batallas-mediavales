@@ -355,8 +355,8 @@ def write_status(fixture: str, service: str, image_id: str, network: str,
     commands = {
         "backend": ("python", "-m", "uvicorn", "app.main:socket_app",
                     "--host", "0.0.0.0", "--port", "8000"),
-        "frontend": ("nginx", "-g", "daemon off; pid /tmp/nginx.pid;"),
-        "nginx": ("nginx", "-g", "daemon off; pid /tmp/nginx.pid;"),
+        "frontend": ("nginx", "-g", "daemon off;"),
+        "nginx": ("nginx", "-g", "daemon off;"),
         "caddy": ("caddy", "run", "--config", "/etc/caddy/Caddyfile",
                   "--adapter", "caddyfile"),
     }
@@ -398,6 +398,8 @@ def write_status(fixture: str, service: str, image_id: str, network: str,
         network_name=network, network_id="0" * 64, alias=network_alias or service,
         command=commands[service], uid=uids[service], bind_mounts=bind_mounts,
         tmpfs_options=tmpfs_options,
+        process_title=(b"nginx: master process nginx -g daemon off;"
+                       if service in {"frontend", "nginx"} else None),
     )
     return container_id, contract
 
@@ -489,29 +491,55 @@ def cleanup(fixture: str) -> None:
 def _validate_pull_request(payload: dict, repository: str) -> dict:
     pull_request = payload.get("pull_request") if isinstance(payload, dict) else None
     if not isinstance(pull_request, dict):
-        raise FixtureError("pull request event payload unavailable")
+        raise FixtureError("PR guard rejected: event.pull_request_missing")
+
+    top_level_number_present = "number" in payload
+    nested_number_present = "number" in pull_request
+    top_level_number = payload.get("number")
+    nested_number = pull_request.get("number")
+    if (top_level_number_present
+            and (type(top_level_number) is not int or top_level_number < 1)):
+        raise FixtureError("PR guard rejected: event.number_invalid")
+    if (nested_number_present
+            and (type(nested_number) is not int or nested_number < 1)):
+        raise FixtureError("PR guard rejected: pr.number_invalid")
+    if (top_level_number_present and nested_number_present
+            and top_level_number != nested_number):
+        raise FixtureError("PR guard rejected: event.pr_number_mismatch")
+    number = nested_number if nested_number_present else top_level_number
+    if number is None:
+        raise FixtureError("PR guard rejected: pr.number_missing")
+
     head = pull_request.get("head")
     base = pull_request.get("base")
     head_repo = head.get("repo") if isinstance(head, dict) else None
     base_repo = base.get("repo") if isinstance(base, dict) else None
-    if (not isinstance(head, dict) or not isinstance(base, dict)
-            or not isinstance(head_repo, dict) or not isinstance(base_repo, dict)
-            or head_repo.get("full_name") != repository
-            or head_repo.get("fork") is not False
-            or base_repo.get("full_name") != repository
-            or pull_request.get("author_association") not in _TRUSTED_ASSOCIATIONS
-            or pull_request.get("state") != "open"
-            or pull_request.get("draft") is not False
-            or type(pull_request.get("number")) is not int
-            or pull_request["number"] < 1
-            or not isinstance(head.get("ref"), str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", head["ref"])
-            or not isinstance(base.get("ref"), str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", base["ref"])
-            or not isinstance(head.get("sha"), str) or not _SHA.fullmatch(head["sha"])
-            or not isinstance(base.get("sha"), str) or not _SHA.fullmatch(base["sha"])):
-        raise FixtureError("PR must be open, same-repository, trusted, and maintainer-synced")
-    return pull_request
+    if not isinstance(head, dict) or not isinstance(base, dict):
+        raise FixtureError("PR guard rejected: pr.head_or_base_invalid")
+    if not isinstance(head_repo, dict) or not isinstance(base_repo, dict):
+        raise FixtureError("PR guard rejected: pr.repository_metadata_missing")
+    if (head_repo.get("full_name") != repository
+            or base_repo.get("full_name") != repository):
+        raise FixtureError("PR guard rejected: pr.repository_mismatch")
+    if head_repo.get("fork") is not False:
+        raise FixtureError("PR guard rejected: pr.head_is_fork")
+    if pull_request.get("author_association") not in _TRUSTED_ASSOCIATIONS:
+        raise FixtureError("PR guard rejected: pr.author_untrusted")
+    if pull_request.get("state") != "open":
+        raise FixtureError("PR guard rejected: pr.not_open")
+    if pull_request.get("draft") is not False:
+        raise FixtureError("PR guard rejected: pr.is_draft_or_unknown")
+    if (not isinstance(head.get("ref"), str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", head["ref"])):
+        raise FixtureError("PR guard rejected: pr.head_ref_invalid")
+    if (not isinstance(base.get("ref"), str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}", base["ref"])):
+        raise FixtureError("PR guard rejected: pr.base_ref_invalid")
+    if not isinstance(head.get("sha"), str) or not _SHA.fullmatch(head["sha"]):
+        raise FixtureError("PR guard rejected: pr.head_sha_invalid")
+    if not isinstance(base.get("sha"), str) or not _SHA.fullmatch(base["sha"]):
+        raise FixtureError("PR guard rejected: pr.base_sha_invalid")
+    return {**pull_request, "number": number}
 
 
 def _validate_ci_context(environ: dict[str, str], payload: dict | None = None) -> dict | None:
@@ -520,13 +548,13 @@ def _validate_ci_context(environ: dict[str, str], payload: dict | None = None) -
             or environ.get("CI") != "true"
             or environ.get("GITHUB_REPOSITORY") != repository
             or environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
-        raise FixtureError("only the repository's hosted GitHub runner may run this fixture")
+        raise FixtureError("PR guard rejected: runner.not_trusted_hosted_context")
     event_name = environ.get("GITHUB_EVENT_NAME")
     if event_name in {"push", "workflow_dispatch"}:
         return None
     if (event_name != "pull_request"
             or environ.get("G5_EDGE_PROVENANCE_PR_OPT_IN") != "true"):
-        raise FixtureError("PR rehearsal requires the explicit hosted-CI opt-in")
+        raise FixtureError("PR guard rejected: event.not_opted_in_pull_request")
     return _validate_pull_request(payload, repository)
 
 
@@ -537,11 +565,11 @@ def _require_ci() -> dict | None:
         try:
             payload = json.loads(Path(event_path).read_text())
         except (OSError, TypeError, json.JSONDecodeError):
-            raise FixtureError("pull request event payload unavailable") from None
+            raise FixtureError("PR guard rejected: event.payload_unavailable") from None
     return _validate_ci_context(os.environ, payload)
 
 
-def _verify_synced_pull_request(repo: Path, pull_request: dict) -> None:
+def _verify_synced_pull_request(repo: Path, pull_request: dict) -> dict:
     number = pull_request["number"]
     base_ref = pull_request["base"]["ref"]
     head_ref = pull_request["head"]["ref"]
@@ -550,9 +578,10 @@ def _verify_synced_pull_request(repo: Path, pull_request: dict) -> None:
             ["git", "-C", str(repo), "check-ref-format", "refs/heads/" + ref],
             capture_output=True, check=False,
         ).returncode:
-            raise FixtureError("invalid PR branch ref")
+                raise FixtureError("PR guard rejected: pr.branch_ref_invalid")
     base_target = "refs/g5-edge-provenance/base"
     head_target = "refs/g5-edge-provenance/head"
+    merge_target = "refs/g5-edge-provenance/merge"
     shallow = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "--is-shallow-repository"], text=True,
     ).strip() == "true"
@@ -563,6 +592,7 @@ def _verify_synced_pull_request(repo: Path, pull_request: dict) -> None:
         "origin",
         f"+refs/heads/{base_ref}:{base_target}",
         f"+refs/pull/{number}/head:{head_target}",
+        f"+refs/pull/{number}/merge:{merge_target}",
     ])
     try:
         subprocess.run(fetch, capture_output=True, check=True, timeout=300)
@@ -572,25 +602,56 @@ def _verify_synced_pull_request(repo: Path, pull_request: dict) -> None:
         fetched_head = subprocess.check_output(
             ["git", "-C", str(repo), "rev-parse", head_target], text=True,
         ).strip()
+        fetched_merge = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", merge_target], text=True,
+        ).strip()
         if (fetched_base != pull_request["base"]["sha"]
                 or fetched_head != pull_request["head"]["sha"]):
-            raise FixtureError("PR refs changed after the event payload was created")
+            raise FixtureError("PR guard rejected: refs.changed_since_event")
         if subprocess.run(
             ["git", "-C", str(repo), "merge-base", "--is-ancestor", base_target, head_target],
             capture_output=True, check=False,
         ).returncode:
-            raise FixtureError("PR head does not contain the exact current base commit")
+            raise FixtureError("PR guard rejected: pr.head_not_synced_to_base")
+        if fetched_base == fetched_head:
+            raise FixtureError("PR guard rejected: pr.head_equals_base")
+        merge_line = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-list", "--parents", "-n", "1", fetched_merge],
+            text=True,
+        ).split()
+        if len(merge_line) != 3 or set(merge_line[1:]) != {fetched_base, fetched_head}:
+            raise FixtureError("PR guard rejected: synthetic_merge_parent_mismatch")
+        checkout_sha = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True,
+        ).strip()
+        head_tree = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", f"{head_target}^{{tree}}"], text=True,
+        ).strip()
+        checkout_tree = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True,
+        ).strip()
+        if checkout_sha not in {fetched_head, fetched_merge} or checkout_tree != head_tree:
+            raise FixtureError("PR guard rejected: checkout_tree_not_verified_head")
+        dirty = subprocess.check_output(
+            ["git", "-C", str(repo), "status", "--porcelain=v1",
+             "--untracked-files=all"],
+        )
+        if dirty:
+            raise FixtureError("PR guard rejected: checkout_worktree_not_clean")
+        return {
+            "head_sha": fetched_head,
+            "head_tree": head_tree,
+            "checkout_sha": checkout_sha,
+            "checkout_tree": checkout_tree,
+        }
     except (OSError, subprocess.SubprocessError) as exc:
-        raise FixtureError("could not verify maintainer-synced PR ancestry") from exc
+        raise FixtureError("PR guard rejected: refs_unavailable_or_unverifiable") from exc
     finally:
-        subprocess.run(
-            ["git", "-C", str(repo), "update-ref", "-d", base_target],
-            capture_output=True, check=False,
-        )
-        subprocess.run(
-            ["git", "-C", str(repo), "update-ref", "-d", head_target],
-            capture_output=True, check=False,
-        )
+        for target in (base_target, head_target, merge_target):
+            subprocess.run(
+                ["git", "-C", str(repo), "update-ref", "-d", target],
+                capture_output=True, check=False,
+            )
 
 
 def main() -> int:
@@ -599,8 +660,9 @@ def main() -> int:
     try:
         pull_request = _require_ci()
         repo = Path(__file__).resolve().parents[1]
+        pull_request_checkout = None
         if pull_request is not None:
-            _verify_synced_pull_request(repo, pull_request)
+            pull_request_checkout = _verify_synced_pull_request(repo, pull_request)
         revision = run(["version", "--format", "{{.Server.Version}}"]).strip()
         if not revision:
             raise FixtureError("Docker daemon version unavailable")
@@ -749,6 +811,7 @@ def main() -> int:
                 "status": "NO-GO",
                 "scope": "controlled-startup-only",
                 "source_revision": source_revision,
+                "pull_request_checkout": pull_request_checkout,
                 "docker_server_version": revision,
                 "network_id": network_id,
                 "images": {

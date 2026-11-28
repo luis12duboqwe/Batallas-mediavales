@@ -45,16 +45,29 @@ class ContainerContract:
     uid: int
     bind_mounts: tuple[tuple[str, str], ...] = ()
     tmpfs_options: tuple[tuple[str, str], ...] = ()
+    process_title: bytes | None = None
 
 
 def verify_process_identity(command_line: bytes, status: str,
                             contract: ContainerContract) -> None:
     if not isinstance(command_line, bytes):
         raise ProvenanceError("process command line unavailable")
-    command = tuple(part.decode("utf-8", errors="strict")
-                    for part in command_line.rstrip(b"\0").split(b"\0"))
+    if contract.process_title is not None:
+        title = contract.process_title
+        if (not isinstance(title, bytes) or b"\0" in title
+                or not command_line.startswith(title + b"\0")
+                or command_line.rstrip(b"\0") != title):
+            raise ProvenanceError("PID 1 does not match the controlled process title")
+    else:
+        try:
+            command = tuple(part.decode("utf-8", errors="strict")
+                            for part in command_line.rstrip(b"\0").split(b"\0"))
+        except UnicodeDecodeError:
+            raise ProvenanceError("process command line unavailable") from None
     match = re.search(r"^Uid:\s+(\d+)\b", status, re.MULTILINE)
-    if command != contract.command or match is None or int(match.group(1)) != contract.uid:
+    if match is None or int(match.group(1)) != contract.uid:
+        raise ProvenanceError("PID 1 does not match the controlled process contract")
+    if contract.process_title is None and command != contract.command:
         raise ProvenanceError("PID 1 does not match the controlled process contract")
 
 

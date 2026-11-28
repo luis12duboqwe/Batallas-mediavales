@@ -34,14 +34,20 @@ In addition to requiring `GITHUB_ACTIONS`, `CI`, the exact repository name,
 and `RUNNER_ENVIRONMENT=github-hosted`, the PR guard checks the event payload:
 open, non-draft PR; head and base repositories both exactly this repository;
 non-fork head; author association `OWNER`, `MEMBER`, or `COLLABORATOR`; and
-well-formed PR number, refs, and commit SHAs. It fetches the exact event base
-branch and PR head through the existing `origin` remote, confirms those refs
-still match the event SHAs, then requires the exact base SHA to be an ancestor
-of the PR head. A stale/unsynced branch, changed ref, unavailable read access,
-or any incomplete event fails closed. This requires only the job's existing
-repository read access and makes no workflow or permissions changes. This is a
-guardrail for a trusted same-repository CI step, not a way to safely run
-unreviewed contributor code with Docker access.
+well-formed PR number, refs, and commit SHAs. It reconciles the top-level event
+PR number with the nested number when both are present. It fetches the exact
+event base branch and PR head through the existing `origin` remote, confirms
+those refs still match the event SHAs, and requires the exact base SHA to be an
+ancestor of the PR head. The checked-out commit must be either that head or
+GitHub's exact two-parent synthetic merge of those refs; in either case, its
+tree must equal the verified PR head tree and the index/worktree must have no
+modified or untracked files. A stale/unsynced branch, changed ref, base-only
+checkout, modified checkout, unavailable read access, or any incomplete event
+fails closed. Guard failures report fixed category labels only, not event
+contents or credentials. This requires only the job's existing repository
+read access and makes no workflow or permissions changes. This is a guardrail
+for a trusted same-repository CI step, not a way to safely run unreviewed
+contributor code with Docker access.
 
 The rehearsal creates a uniquely labelled Docker bridge network marked
 `internal`, with no published ports. The public proxy images are pulled by
@@ -60,8 +66,12 @@ policy, and memory/CPU/PID limits. The only writable locations are explicit
 ephemeral `tmpfs` mounts. No container publishes a host port.
 
 Before probes, the runner records and verifies container IDs, image IDs,
-PID-1 arguments and UID, read-only mounts, network ID and aliases, and the
-internal bridge settings. It verifies the HTTP health path, the real FastAPI
+Docker `Path`/`Args`, process identity and UID, read-only mounts, network ID
+and aliases, and the internal bridge settings. For Nginx, the kernel process
+title must be the exact `nginx: master process nginx -g daemon off;` launch
+string with only NUL padding; a worker title or other title is rejected. Its
+PID file is declared once in the pinned config, not repeated in the `-g`
+argument. It verifies the HTTP health path, the real FastAPI
 `/api/health` route, and the real built frontend. The G5 admission marker
 starts open; the lab removes it and verifies API and Socket.IO return the
 maintenance 503, while the frontend remains served. It recreates the marker

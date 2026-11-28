@@ -25,6 +25,7 @@ from ops.ci_g5_edge_provenance import (
     _verify_synced_pull_request,
     assert_rejected_config,
     config_bundle,
+    write_status,
 )
 
 
@@ -39,16 +40,17 @@ def fixture():
     contract = ContainerContract(
         service="nginx", container_id=CONTAINER_ID, image_id=IMAGE_ID,
         network_name=FIXTURE, network_id=NETWORK_ID, alias="nginx",
-        command=("nginx", "-g", "daemon off; pid /tmp/nginx.pid;"),
+        command=("nginx", "-g", "daemon off;"),
         uid=101,
         bind_mounts=(("/tmp/nginx.conf", "/etc/nginx/nginx.conf"),),
         tmpfs_options=(("/tmp", "rw,noexec,nosuid,size=32m,uid=101,gid=101,mode=700"),),
+        process_title=b"nginx: master process nginx -g daemon off;",
     )
     row = {
         "Id": CONTAINER_ID,
         "Image": IMAGE_ID,
         "Path": "nginx",
-        "Args": ["-g", "daemon off; pid /tmp/nginx.pid;"],
+        "Args": ["-g", "daemon off;"],
         "Config": {"User": "101:101", "Labels": {
             "medievol.g5.edge-fixture": FIXTURE,
             "com.docker.compose.project": FIXTURE,
@@ -73,7 +75,7 @@ def fixture():
             {"Type": "tmpfs", "Destination": "/tmp", "RW": True},
         ],
     }
-    cmdline = b"nginx\0-g\0daemon off; pid /tmp/nginx.pid;\0"
+    cmdline = b"nginx: master process nginx -g daemon off;\0\0\0"
     status = "Name:\tnginx\nUid:\t101\t101\t101\t101\n"
     return contract, row, cmdline, status
 
@@ -86,7 +88,8 @@ def test_controlled_container_identity_is_accepted():
 @pytest.mark.parametrize(
     "change",
     [
-        "container-replaced", "image-replaced", "wrong-command", "wrong-uid",
+        "container-replaced", "image-replaced", "wrong-command", "wrong-title",
+        "worker-title", "wrong-title-padding", "wrong-uid",
         "paused", "not-running", "privileged", "writable-root", "extra-capability",
         "capabilities-not-dropped", "restart-policy", "published-port",
         "wrong-network", "alias-drift", "writable-bind", "extra-bind",
@@ -101,6 +104,12 @@ def test_container_runtime_drift_fails_closed(change):
         row["Image"] = "sha256:" + "e" * 64
     elif change == "wrong-command":
         row["Args"] = ["-s", "reload"]
+    elif change == "wrong-title":
+        cmdline = b"nginx: master process nginx -s reload;\0\0"
+    elif change == "worker-title":
+        cmdline = b"nginx: worker process\0\0"
+    elif change == "wrong-title-padding":
+        cmdline = b"nginx: master process nginx -g daemon off;\0 \0"
     elif change == "wrong-uid":
         status = "Name:\tnginx\nUid:\t0\t0\t0\t0\n"
     elif change == "paused":
@@ -174,11 +183,31 @@ def test_ci_config_bundle_is_derived_and_routes_are_pinned(tmp_path):
     assert b"proxy_set_header Upgrade $http_upgrade;" in nginx
     assert b"listen 8081;" in frontend
     assert b"server frontend:8081;" in nginx
+    assert nginx.count(b"pid /tmp/nginx.pid;") == 1
+    assert frontend.count(b"pid /tmp/nginx.pid;") == 1
     for name, (path, digest) in configs.items():
         assert read_config(path, digest) == digest
         fixed_config(name, path.read_bytes(), digest)
         assert_rejected_config(path, digest)
         assert read_config(path, digest) == digest
+
+
+@pytest.mark.parametrize("service", ["frontend", "nginx"])
+def test_nginx_startup_uses_config_pid_once_without_duplicate_global_directive(
+        service, monkeypatch):
+    captured = []
+    monkeypatch.setattr(
+        "ops.ci_g5_edge_provenance.run",
+        lambda args, **kwargs: captured.extend(args) or CONTAINER_ID + "\n",
+    )
+    _, contract = write_status(
+        FIXTURE, service, IMAGE_ID, FIXTURE,
+        bind_mounts=(("/tmp/nginx.conf", "/etc/nginx/nginx.conf"),),
+    )
+    assert contract.command == ("nginx", "-g", "daemon off;")
+    assert contract.process_title == b"nginx: master process nginx -g daemon off;"
+    assert captured[-5:-3] == ["--entrypoint", "nginx"]
+    assert captured[-3:] == [IMAGE_ID, "-g", "daemon off;"]
 
 
 def test_ci_probe_programs_are_valid_python():
@@ -202,6 +231,7 @@ def trusted_ci_context():
 def trusted_pr_payload():
     repository = "luis12duboqwe/Batallas-mediavales"
     return {
+        "number": 123,
         "pull_request": {
             "number": 123,
             "state": "open",
@@ -236,6 +266,31 @@ def test_hosted_pr_guard_requires_explicit_opt_in_and_trusted_same_repo():
     ):
         with pytest.raises(FixtureError):
             _validate_ci_context(env, event)
+
+
+def test_hosted_pr_guard_reconciles_top_level_and_nested_number():
+    event = trusted_pr_payload()
+    assert _validate_ci_context(trusted_ci_context(), event)["number"] == 123
+
+    top_level_only = trusted_pr_payload()
+    del top_level_only["pull_request"]["number"]
+    assert _validate_ci_context(trusted_ci_context(), top_level_only)["number"] == 123
+
+    mismatched = trusted_pr_payload()
+    mismatched["number"] = 124
+    with pytest.raises(FixtureError) as error:
+        _validate_ci_context(trusted_ci_context(), mismatched)
+    assert str(error.value) == "PR guard rejected: event.pr_number_mismatch"
+
+    invalid_top_level = trusted_pr_payload()
+    invalid_top_level["number"] = "123"
+    with pytest.raises(FixtureError, match="event.number_invalid"):
+        _validate_ci_context(trusted_ci_context(), invalid_top_level)
+
+    invalid_nested = trusted_pr_payload()
+    invalid_nested["pull_request"]["number"] = False
+    with pytest.raises(FixtureError, match="pr.number_invalid"):
+        _validate_ci_context(trusted_ci_context(), invalid_nested)
 
 
 @pytest.mark.parametrize(
@@ -287,6 +342,13 @@ def test_pr_sync_check_requires_the_exact_base_to_be_in_pr_head(tmp_path):
     git("commit", "-am", "pr change")
     head_sha = git("rev-parse", "HEAD")
     git("push", "origin", "pr:refs/pull/42/head")
+    head_tree = git("rev-parse", f"{head_sha}^{{tree}}")
+    merge_sha = subprocess.check_output(
+        ["git", "-C", str(work), "commit-tree", head_tree, "-p", base_sha,
+         "-p", head_sha, "-m", "synthetic merge"],
+        text=True,
+    ).strip()
+    git("push", "origin", f"{merge_sha}:refs/pull/42/merge")
     subprocess.run(["git", "clone", str(remote), str(checkout)], check=True, capture_output=True)
 
     pull_request = {
@@ -294,15 +356,53 @@ def test_pr_sync_check_requires_the_exact_base_to_be_in_pr_head(tmp_path):
         "head": {"ref": "pr", "sha": head_sha},
         "base": {"ref": "main", "sha": base_sha},
     }
+    subprocess.run(
+        ["git", "-C", str(checkout), "checkout", head_sha],
+        check=True, capture_output=True,
+    )
     _verify_synced_pull_request(checkout, pull_request)
+
+    subprocess.run(
+        ["git", "-C", str(checkout), "checkout", merge_sha],
+        check=True, capture_output=True,
+    )
+    verified = _verify_synced_pull_request(checkout, pull_request)
+    assert verified["head_sha"] == head_sha
+    assert verified["head_tree"] == verified["checkout_tree"] == head_tree
+    assert verified["checkout_sha"] == merge_sha
+
+    subprocess.run(
+        ["git", "-C", str(checkout), "checkout", base_sha],
+        check=True, capture_output=True,
+    )
+    with pytest.raises(FixtureError, match="checkout_tree_not_verified_head"):
+        _verify_synced_pull_request(checkout, pull_request)
+
+    subprocess.run(
+        ["git", "-C", str(checkout), "checkout", head_sha],
+        check=True, capture_output=True,
+    )
+    (checkout / "tracked").write_text("modified\n")
+    with pytest.raises(FixtureError, match="checkout_worktree_not_clean"):
+        _verify_synced_pull_request(checkout, pull_request)
+    subprocess.run(
+        ["git", "-C", str(checkout), "checkout", "--", "tracked"],
+        check=True, capture_output=True,
+    )
+    (checkout / "untracked").write_text("untracked\n")
+    with pytest.raises(FixtureError, match="checkout_worktree_not_clean"):
+        _verify_synced_pull_request(checkout, pull_request)
+    (checkout / "untracked").unlink()
 
     git("checkout", "main")
     (work / "tracked").write_text("new base\n")
     git("commit", "-am", "new base")
     new_base_sha = git("rev-parse", "HEAD")
     git("push", "origin", "main")
+    with pytest.raises(FixtureError, match="refs.changed_since_event"):
+        _verify_synced_pull_request(checkout, pull_request)
     pull_request["base"]["sha"] = new_base_sha
-    with pytest.raises(FixtureError, match="exact current base"):
+    with pytest.raises(FixtureError, match="pr.head_not_synced_to_base"):
         _verify_synced_pull_request(checkout, pull_request)
 
 
