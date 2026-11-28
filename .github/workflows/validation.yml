@@ -456,6 +456,23 @@ jobs:
         env:
           CI: "true"
         run: python3 -m ops.ci_g5_logical_clone
+      - name: Set up Python for experimental catalog evidence
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Rehearse limited PG15 catalog equivalence and live adversaries
+        timeout-minutes: 25
+        env:
+          CI: "true"
+          G5_CATALOG_LIVE: "1"
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD --
+          test "$(docker image inspect -f '{{.Id}}' medievol-g5-backend:ci)" = "$(docker image inspect -f '{{.Id}}' "bm-g5-full-schema-head:$(git rev-parse HEAD)")"
+          python -m ops.ci_g5_catalog_equivalence
+          python -m venv "$RUNNER_TEMP/g5-catalog-venv"
+          "$RUNNER_TEMP/g5-catalog-venv/bin/python" -m pip install pytest==9.1.1
+          "$RUNNER_TEMP/g5-catalog-venv/bin/python" -m pytest --noconftest -o addopts='' -q -s tests/test_g5_catalog_equivalence_ci.py
       - name: Build frontend image
         run: docker build --tag medievol-g5-frontend:ci --file batalla_medieval_frontend/Dockerfile batalla_medieval_frontend
       - name: Verify shipped frontend is readable to Nginx
