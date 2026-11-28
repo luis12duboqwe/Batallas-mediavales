@@ -177,7 +177,9 @@ def compare(source, witness, clone, source_fixture, witness_fixture, clone_fixtu
         "target_predicate_typed_validation": True,
         "non_target_dump_blocks_exact": True,
         "target_index_nonpredicate_sql_and_metadata_exact": True,
+        "backend_image_provenance_verified": False,
         "blockers": [
+            "backend image provenance and its relationship to checkout HEAD are unverified",
             "full semantic catalog equivalence is not established",
             "unexported internal object metadata and dependencies are not fully covered",
             "user-defined type, operator, and function implementations are not semantically validated",
@@ -270,7 +272,7 @@ def main():
         row = _single(docker(["image", "inspect", tag]).stdout)
         image = row.get("Id")
         require(isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image)
-                and tag in (row.get("RepoTags") or []), "exact CI-built backend image missing")
+                and tag in (row.get("RepoTags") or []), "requested backend image tag missing")
         result = rehearse(image, archive_path, compare_predicates)
         archive_path.unlink()
         print(json.dumps(result | {"head": sha, "image_id": image}, sort_keys=True))

@@ -64,7 +64,11 @@ python -m ops.ci_g5_catalog_equivalence
 ```
 
 No acepta un destino de base de datos ni realiza ninguna operación en un VPS.
-No se ha añadido un workflow ni una puerta de CI.
+El archivo de fixture se crea exclusivamente con modo 0600 en la raíz del
+checkout, está ignorado por Git y se elimina al completar el ensayo; tras
+fallo se conserva para diagnóstico. En ese caso no se garantiza que el fence
+de recursos retenidos siga cerrado. No se ha añadido un workflow ni una
+puerta de CI.
 
 Las pruebas enfocadas usan pytest existente:
 
@@ -79,6 +83,11 @@ La prueba PG15 con mutaciones reales exige además `G5_CATALOG_LIVE=1`,
 socket local y la imagen backend etiquetada como arriba. Las pruebas sin opt-in
 no equivalen a un ensayo real y no requieren Docker.
 
+La etiqueta de imagen es mutable: el ensayo comprueba que existe y registra
+su ID, pero no autentica que se haya construido desde el checkout indicado.
+La procedencia debe verificarse independientemente; no se deduce del HEAD
+registrado ni de la coincidencia entre restauraciones.
+
 En el runner hospedado de esta investigación, el comparador pasó 67 casos
 con evidencia de árboles PG15 capturada de fixtures (esa selección aislada
 no estableció que ambos árboles procedieran del mismo archivo). El ensayo
@@ -86,7 +95,9 @@ integrado sí restauró un único archivo en dos clústeres independientes:
 50 tablas y 48 secuencias. La ejecución opt-in del archivo de pruebas del
 ensayo informó 22 casos aprobados, incluyendo mutaciones reales de operador y
 lenguaje en los catálogos desechables; la ejecución sin opt-in informó 21
-aprobados y un omitido. Son resultados de este runner, no un gate de CI.
+aprobados y un omitido. Tras añadir el bloqueo de procedencia, la ejecución
+sin opt-in informó 22 aprobados y un omitido; no se repitió el ensayo real.
+Son resultados de este runner, no un gate de CI.
 
 ## Límites
 

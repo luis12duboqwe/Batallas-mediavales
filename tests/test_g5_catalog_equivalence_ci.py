@@ -48,6 +48,13 @@ def test_only_predicate_may_differ_and_hashes_remain_actual(monkeypatch):
     assert "equivalent_catalog_sha256" not in result
 
 
+def test_image_provenance_is_explicitly_unverified(monkeypatch):
+    source = inventory()
+    result = compare_offline(monkeypatch, source, deepcopy(source), deepcopy(source))
+    assert result["backend_image_provenance_verified"] is False
+    assert "backend image provenance and its relationship to checkout HEAD are unverified" in result["blockers"]
+
+
 @pytest.mark.parametrize("checker", [lambda *a, **k: False, lambda *a, **k: None,
                                       lambda *a, **k: 1])
 def test_checker_must_explicitly_accept(monkeypatch, checker):
