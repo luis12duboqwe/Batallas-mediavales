@@ -67,8 +67,12 @@ No acepta un destino de base de datos ni realiza ninguna operación en un VPS.
 El archivo de fixture se crea exclusivamente con modo 0600 en la raíz del
 checkout, está ignorado por Git y se elimina al completar el ensayo; tras
 fallo se conserva para diagnóstico. En ese caso no se garantiza que el fence
-de recursos retenidos siga cerrado. No se ha añadido un workflow ni una
-puerta de CI.
+de recursos retenidos siga cerrado. La rama añade un paso experimental al job
+de imágenes de Validation: utiliza el backend construido y etiquetado en ese
+mismo job, verifica que ambos tags apuntan al mismo ID, ejecuta el ensayo real
+y habilita explícitamente las mutaciones PostgreSQL mediante G5_CATALOG_LIVE=1.
+El paso debe fallar si falla cualquiera de los ensayos; no cambia el gate de
+hash exacto del planner ni certifica G5. Su resultado está pendiente de CI.
 
 Las pruebas enfocadas usan pytest existente:
 
@@ -97,7 +101,8 @@ ensayo informó 22 casos aprobados, incluyendo mutaciones reales de operador y
 lenguaje en los catálogos desechables; la ejecución sin opt-in informó 21
 aprobados y un omitido. Tras añadir el bloqueo de procedencia, la ejecución
 sin opt-in informó 22 aprobados y un omitido; no se repitió el ensayo real.
-Son resultados de este runner, no un gate de CI.
+Son resultados históricos de este runner, anteriores al nuevo paso experimental
+de CI; no acreditan el HEAD que incorpora dicho paso.
 
 ## Límites
 
