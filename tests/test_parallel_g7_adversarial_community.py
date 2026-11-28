@@ -1467,3 +1467,111 @@ def test_http_alliance_chat_rechecks_membership_after_world_lock(db_session, use
     assert error.value.status_code == 403
     assert db_session.query(models.ChatMessage).count() == 0
     db_session.rollback()
+
+
+@pytest.mark.parametrize("lifecycle", ["paused", "closed"])
+def test_privacy_writes_remain_available_in_non_open_worlds(db_session, user, lifecycle):
+    from app.services import social_privacy
+
+    world = db_session.query(models.World).first()
+    peer = models.User(username="g7_privacy_peer", email="g7-privacy-peer@example.com",
+                       hashed_password="placeholder", is_verified=True)
+    db_session.add(peer)
+    db_session.flush()
+    _joined(db_session, user, world)
+    _joined(db_session, peer, world)
+    world.lifecycle_status = lifecycle
+    world.is_active = False
+    db_session.commit()
+
+    first = social_privacy.block_user(db_session, user.id, peer.id, world.id)
+    assert social_privacy.block_user(db_session, user.id, peer.id, world.id).id == first.id
+    assert social_privacy.interaction_blocked(db_session, peer.id, user.id, world.id)
+    social_privacy.unblock_user(db_session, user.id, peer.id, world.id)
+    social_privacy.unblock_user(db_session, user.id, peer.id, world.id)
+    assert not social_privacy.interaction_blocked(db_session, user.id, peer.id, world.id)
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="PostgreSQL row lock ordering")
+@pytest.mark.parametrize("operation", ["block", "unblock"])
+def test_privacy_world_lock_precedes_participants_during_message_send(db_session, user, operation):
+    from sqlalchemy import event
+    from app.services import social_privacy
+    from app.routers import message as message_router
+
+    world = db_session.query(models.World).first()
+    peer = models.User(username="g7_privacy_lock_peer", email="g7-privacy-lock@example.com",
+                       hashed_password="placeholder", is_verified=True, world_id=world.id)
+    db_session.add(peer)
+    db_session.flush()
+    user.world_id = world.id
+    _joined(db_session, user, world)
+    _joined(db_session, peer, world)
+    db_session.commit()
+    sender_id, peer_id, world_id = user.id, peer.id, world.id
+    if operation == "unblock":
+        social_privacy.block_user(db_session, peer_id, sender_id, world_id)
+    db_session.rollback()
+
+    first_lock = threading.Event()
+    lock_order = []
+    errors = []
+    results = []
+
+    def observe(connection, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if threading.current_thread().name != "g7-privacy-writer" or "for update" not in sql:
+            return
+        if "worlds" in sql:
+            lock_order.append("world")
+        elif "users" in sql:
+            lock_order.append("users")
+        else:
+            lock_order.append("other")
+        first_lock.set()
+
+    def privacy_write():
+        session = SessionLocal()
+        try:
+            session.execute(text("SET LOCAL lock_timeout = '5s'"))
+            method = getattr(social_privacy, operation + "_user")
+            method(session, peer_id, sender_id, world_id)
+            results.append("ok")
+        except Exception as exc:
+            errors.append(exc)
+            session.rollback()
+        finally:
+            session.close()
+
+    writer = threading.Thread(target=privacy_write, name="g7-privacy-writer")
+    started = False
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        db_session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        world_lifecycle.require_world_open(db_session, world_id)
+        writer.start()
+        started = True
+        assert first_lock.wait(5), "Privacy writer did not attempt a row lock"
+        assert lock_order[0] == "world", "Privacy must not acquire user locks before world"
+        sender = db_session.query(models.User).filter_by(id=sender_id).one()
+        payload = schemas.MessageCreate(receiver_id=peer_id, subject="G7 privacy race",
+                                        content="Valid private content")
+        if operation == "block":
+            delivered = message_router.send_message(payload, db_session, sender)
+            assert delivered.id
+        else:
+            with pytest.raises(HTTPException) as exc:
+                message_router.send_message(payload, db_session, sender)
+            assert exc.value.status_code == 403
+    finally:
+        db_session.rollback()
+        if started:
+            writer.join(10)
+        event.remove(engine, "before_cursor_execute", observe)
+
+    assert not writer.is_alive(), "Privacy operation did not finish"
+    assert errors == []
+    assert results == ["ok"]
+    assert lock_order[:2] == ["world", "users"]
+    db_session.expire_all()
+    assert social_privacy.interaction_blocked(db_session, sender_id, peer_id, world_id) == (operation == "block")
