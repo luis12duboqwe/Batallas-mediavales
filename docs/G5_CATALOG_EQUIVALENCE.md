@@ -121,3 +121,17 @@ El ensayo no prueba backup externo, aislamiento continuo de administradores,
 RPO ni condiciones de producción. Las comprobaciones son observaciones
 puntuales en clústeres desechables, no una barrera contra administradores
 privilegiados concurrentes. Todo lo no cubierto debe seguir siendo NO-GO.
+
+## Validación alojada y límite de revisión
+
+El job Container images 141131900510, Validation 46193826119, del HEAD de PR
+4e558849c1f035f8c256d2661a643f22a9fea851 ejecutó el ensayo PG15 y 23 pruebas,
+incluidas las mutaciones reales. Se verificaron 50 tablas, 48 secuencias,
+igualdad de bloques no objetivo y validación tipada del predicado. Los hashes
+originales del catálogo fuente/restaurado siguieron siendo distintos; no se
+certificó equivalencia completa ni procedencia integral.
+
+En la sincronización con main, Validation 46196182122 se detuvo en el guard
+`pr.is_draft_or_unknown` antes del ensayo de edge. Se habilita revisión del PR
+para ejecutar el guard sin cambiar sus requisitos. Se repite CI del nuevo HEAD;
+no se autoriza merge automático, relajación del planner ni apertura G5.
