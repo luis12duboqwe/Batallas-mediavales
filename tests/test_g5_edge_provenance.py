@@ -14,6 +14,7 @@ from ops.g5_edge_provenance import (
     sha256,
     verify_container,
     verify_network,
+    verify_tmpfs_mountinfo,
 )
 from ops.ci_g5_edge_provenance import (
     _APP_PROBE,
@@ -143,6 +144,7 @@ def test_container_runtime_drift_fails_closed(change):
         row["HostConfig"]["Tmpfs"]["/unplanned"] = "rw"
     elif change == "missing-tmpfs":
         row["Mounts"] = row["Mounts"][:-1]
+        row["HostConfig"]["Tmpfs"].pop("/tmp")
     elif change == "writable-security":
         row["HostConfig"]["SecurityOpt"] = []
     elif change == "unbounded-resources":
@@ -520,3 +522,36 @@ def _run_socket_handshake(headers, *, terminate=True):
                     if isinstance(node, ast.FunctionDef) and node.name == "connect")
     exec(compile(ast.Module(body=[function], type_ignores=[]), "<socket probe>", "exec"), scope)
     return scope["connect"]("fixture")
+
+
+def test_legacy_tmpfs_inspect_omission_requires_independent_runtime_evidence():
+    contract, row, cmdline, status = fixture()
+    row["Mounts"] = row["Mounts"][:-1]
+    verify_container(row, contract, cmdline, status)
+    verify_tmpfs_mountinfo(
+        "42 30 0:27 / /tmp rw,nosuid,noexec,relatime - tmpfs tmpfs rw,size=32768k",
+        contract,
+    )
+
+
+@pytest.mark.parametrize("mountinfo", [
+    "",
+    "42 30 0:27 / /tmp rw,nosuid,relatime - tmpfs tmpfs rw",
+    "42 30 0:27 / /tmp rw,noexec,relatime - tmpfs tmpfs rw",
+    "42 30 0:27 / /tmp ro,nosuid,noexec - tmpfs tmpfs ro",
+    "42 30 0:27 / /tmp rw,nosuid,noexec - ext4 /dev/sda rw",
+    "42 30 0:27 / /tmp rw,nosuid,noexec - tmpfs tmpfs rw\n"
+    "43 30 0:28 / /tmp rw,nosuid,noexec - tmpfs tmpfs rw",
+    "malformed",
+])
+def test_runtime_tmpfs_drift_fails_closed(mountinfo):
+    contract, _, _, _ = fixture()
+    with pytest.raises(ProvenanceError):
+        verify_tmpfs_mountinfo(mountinfo, contract)
+
+
+def test_unplanned_inspect_tmpfs_is_rejected_even_if_host_options_match():
+    contract, row, cmdline, status = fixture()
+    row["Mounts"].append({"Type": "tmpfs", "Destination": "/extra", "RW": True})
+    with pytest.raises(ProvenanceError):
+        verify_container(row, contract, cmdline, status)

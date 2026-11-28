@@ -21,6 +21,7 @@ from ops.g5_edge_provenance import (
     sha256,
     verify_container,
     verify_network,
+    verify_tmpfs_mountinfo,
 )
 
 
@@ -427,6 +428,9 @@ def inspect_contract(contract: ContainerContract, network_id: str,
     status = invoke(["exec", contract.container_id, "cat", "/proc/1/status"],
                     binary=True).stdout.decode("ascii", errors="replace")
     verify_container(row, contract, command_line, status)
+    mountinfo = invoke(["exec", contract.container_id, "cat", "/proc/1/mountinfo"],
+                       binary=True).stdout.decode("ascii", errors="strict")
+    verify_tmpfs_mountinfo(mountinfo, contract)
     if check_network_name:
         network = json.loads(run(["network", "inspect", check_network_name]))[0]
         verify_network(network, network_id, check_network_name)

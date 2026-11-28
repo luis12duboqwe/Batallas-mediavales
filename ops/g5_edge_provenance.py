@@ -144,10 +144,43 @@ def verify_container(row: dict, contract: ContainerContract,
     expected_tmpfs = dict(contract.tmpfs_options)
     if (not isinstance(host_tmpfs, dict)
             or observed_mounts != expected_mounts
-            or observed_tmpfs != set(expected_tmpfs)
+            or not observed_tmpfs.issubset(expected_tmpfs)
             or host_tmpfs != expected_tmpfs):
-        raise ProvenanceError("container bind mounts differ from the launch contract")
+        raise ProvenanceError(
+            f"{contract.service}: container mounts differ from launch contract "
+            f"(bind targets match={observed_mounts == expected_mounts}, "
+            f"inspect tmpfs targets={sorted(observed_tmpfs)}, "
+            f"expected tmpfs targets={sorted(expected_tmpfs)}, "
+            f"host options match={host_tmpfs == expected_tmpfs})"
+        )
     verify_process_identity(command_line, process_status, contract)
+
+
+def verify_tmpfs_mountinfo(mountinfo: str, contract: ContainerContract) -> None:
+    """Confirm --tmpfs mounts in PID 1's namespace, not only Docker metadata.
+
+    Docker's legacy --tmpfs flag may be represented in HostConfig.Tmpfs
+    without a corresponding entry in the inspect Mounts array.
+    """
+    expected = dict(contract.tmpfs_options)
+    observed = {}
+    for line in mountinfo.splitlines():
+        before, separator, after = line.partition(" - ")
+        fields = before.split()
+        filesystem = after.split()
+        if not separator or len(fields) < 6 or len(filesystem) < 3:
+            raise ProvenanceError("malformed PID 1 mountinfo")
+        target = fields[4]
+        if target not in expected:
+            continue
+        flags = set(fields[5].split(","))
+        if (target in observed or filesystem[0] != "tmpfs"
+                or not {"rw", "noexec", "nosuid"}.issubset(flags)
+                or "ro" in flags):
+            raise ProvenanceError(f"{contract.service}: unsafe runtime tmpfs at {target}")
+        observed[target] = True
+    if set(observed) != set(expected):
+        raise ProvenanceError(f"{contract.service}: runtime tmpfs targets missing")
 
 
 def verify_network(row: dict, network_id: str, fixture: str,
