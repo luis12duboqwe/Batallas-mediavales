@@ -142,8 +142,16 @@ async function keyboardAndDialog(page) {
   const dialog = page.getByRole('dialog', { name: 'Invitar Jugador' });
   await dialog.waitFor({ state: 'visible', timeout });
   assert.equal(await dialog.getAttribute('aria-modal'), 'true');
-  await page.waitForFunction(() => document.querySelector('[role="dialog"]')?.contains(document.activeElement));
+  // Verify initial focus and both actual wrap branches, not just recovery.
+  await page.waitForFunction(() => document.activeElement?.id === 'alliance-invite-search');
+  await page.keyboard.press('Shift+Tab');
+  await page.waitForFunction(() => document.activeElement?.textContent?.trim() === 'Cancelar');
+  await page.keyboard.press('Tab');
+  await page.waitForFunction(() => document.activeElement?.id === 'alliance-invite-search');
+
+  // Separately exercise recovery when focus is on the dialog itself.
   await dialog.focus();
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'dialog');
   await page.keyboard.press('Shift+Tab');
   await page.waitForFunction(() => document.activeElement?.textContent?.trim() === 'Cancelar');
   await page.keyboard.press('Tab');
