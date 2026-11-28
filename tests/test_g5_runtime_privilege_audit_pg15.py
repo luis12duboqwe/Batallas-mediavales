@@ -172,6 +172,49 @@ def test_fixture_cleans_owned_container_when_start_fails(monkeypatch):
                           ("rm", "--force", "--volumes", identity)]
 
 
+
+def _wait_final_postgres(docker, container_id, *, attempts=60):
+    # The image entrypoint starts a temporary Unix-socket-only server during
+    # initdb. Do not accept it as readiness of the final postmaster.
+    for _ in range(attempts):
+        result = docker(
+            "exec", "-e", "PGPASSWORD=synthetic-fixture", container_id,
+            "psql", "-X", "-w", "-h", "127.0.0.1", "-U", "postgres",
+            "-d", "postgres", "-Atqc",
+            "SELECT current_setting('server_version_num')::int BETWEEN 150000 AND 159999;",
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip() == "t":
+            return
+        time.sleep(1)
+    raise RuntimeError("disposable final PostgreSQL 15 TCP server did not become ready")
+
+
+def test_wait_final_postgres_requires_authenticated_tcp_query(monkeypatch):
+    calls = []
+    results = iter([
+        subprocess.CompletedProcess([], 2, "", ""),
+        subprocess.CompletedProcess([], 0, "f\n", ""),
+        subprocess.CompletedProcess([], 0, "t\n", ""),
+    ])
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    def docker(*args, **kwargs):
+        calls.append((args, kwargs))
+        return next(results)
+
+    _wait_final_postgres(docker, "a" * 64, attempts=3)
+    assert len(calls) == 3
+    assert all("-h" in args and "127.0.0.1" in args and "psql" in args
+               and kwargs == {"check": False} for args, kwargs in calls)
+
+
+def test_wait_final_postgres_rejects_never_ready(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="final PostgreSQL 15 TCP"):
+        _wait_final_postgres(lambda *a, **k: subprocess.CompletedProcess([], 2, "", ""), "a" * 64, attempts=2)
+
+
 @pytest.fixture(scope="module")
 def pg():
     if os.environ.get("G5_PRIVILEGE_AUDIT_PG15") != "1":
@@ -203,12 +246,7 @@ def pg():
                 return docker(*args, check=check)
 
             docker("start", container_id)
-            for _ in range(60):
-                if docker("exec", container_id, "pg_isready", "-U", "postgres", check=False).returncode == 0:
-                    break
-                time.sleep(1)
-            else:
-                pytest.fail("disposable PostgreSQL 15 did not start")
+            _wait_final_postgres(docker, container_id)
             sql("CREATE ROLE game_app;", "postgres")
             sql("CREATE DATABASE game_ci;", "postgres")
             sql("REVOKE CREATE ON SCHEMA public FROM PUBLIC; "
