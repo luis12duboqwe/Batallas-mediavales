@@ -425,6 +425,16 @@ jobs:
           chmod 700 "$workspace"
           python3 -m ops.ci_g5_multiwriter_lifecycle "$workspace"
           rmdir "$workspace"
+      - name: Rehearse same-source multiwriter rollback with verified FD (partial G5)
+        timeout-minutes: 25
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-source-restore.XXXXXX")"
+          chmod 700 "$workspace"
+          python3 -m ops.ci_g5_multiwriter_lifecycle "$workspace" --source-restore
+          rmdir "$workspace"
       - name: Rehearse verified-FD restore bridge on disposable PG15 (partial G5)
         timeout-minutes: 25
         env:

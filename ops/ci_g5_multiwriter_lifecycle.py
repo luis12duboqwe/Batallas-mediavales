@@ -411,10 +411,10 @@ class InFlightBuilding:
 def main():
     import sys
     from ops.ci_g5_actual_multiwriter import run_case
-    if len(sys.argv) != 2:
-        print("usage: python -m ops.ci_g5_multiwriter_lifecycle WORKSPACE", file=sys.stderr)
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--source-restore"):
+        print("usage: python -m ops.ci_g5_multiwriter_lifecycle WORKSPACE [--source-restore]", file=sys.stderr)
         return 2
-    run_case(sys.argv[1], in_flight=True)
+    run_case(sys.argv[1], in_flight=True, source_restore=len(sys.argv) == 3)
     return 0
 
 

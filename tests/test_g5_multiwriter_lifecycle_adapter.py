@@ -256,3 +256,15 @@ def test_inflight_queue_outcomes_are_atomic_and_preserve_exact_request(after, ex
             classify_building_result(before, after, 2, 3)
     else:
         assert classify_building_result(before, after, 2, 3) == expected
+
+
+@pytest.mark.parametrize("field", ["rows", "sequences", "database", "namespace", "hash"])
+def test_source_restore_refuses_missing_or_different_evidence(field):
+    from ops.ci_g5_multiwriter_source_restore import classify_restored
+    before = {"rows": {"a": "confirmed"}, "sequences": {"s": "1:t"},
+              "database": "db", "namespace": "acl", "catalog": ("schema",), "hash": "a"*64}
+    after = deepcopy(before)
+    assert classify_restored(before, after) == "exact_source_restore_verified"
+    after[field] = None
+    with pytest.raises(StateError):
+        classify_restored(before, after)

@@ -407,7 +407,7 @@ def cleanup(project, network, ids):
     run(["network", "rm", network])
 
 
-def run_case(workspace, *, in_flight=False):
+def run_case(workspace, *, in_flight=False, source_restore=False):
     require_hosted()
     sha = checkout_sha()
     base = Path(workspace)
@@ -581,6 +581,12 @@ def run_case(workspace, *, in_flight=False):
                                       (addresses["worker1"], addresses["worker2"]))
             flight.start()
             port.in_flight = flight
+        if source_restore:
+            from ops.ci_g5_multiwriter_source_restore import rehearse_source_restore
+            rehearse_source_restore(port, mid, flight)
+            if checkout_sha() != sha:
+                raise StateError("checkout changed during source restore")
+            return
         manifest = G5Preparation().prepare(request, port)
         if manifest.phase is not Phase.PREPARED:
             raise StateError("PREPARED was not persisted")
