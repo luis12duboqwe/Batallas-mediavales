@@ -51,7 +51,12 @@ contributor code with Docker access.
 
 The rehearsal creates a uniquely labelled Docker bridge network marked
 `internal`, with no published ports. The public proxy images are pulled by
-immutable OCI index digest. Backend and frontend images are built from the
+immutable OCI index digest. The isolated Caddy derivative removes the
+upstream binary's file capability using its existing setcap/getcap utilities,
+without adding runtime capabilities or installing packages; both upstream and
+derived image IDs are recorded. This avoids the upstream non-root/cap-drop ALL
+conflict (caddy-docker issue #461). The fixture uses explicit HTTP on port 8080;
+production TLS configuration is unchanged. Backend and frontend images are built from the
 checked-out source, then run and recorded by Docker image ID; the source
 revision and source-tree hashes are included in the output.
 

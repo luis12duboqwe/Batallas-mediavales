@@ -332,10 +332,43 @@ def build_app_image(repo: Path, service: str, fixture: str, tag: str,
     return image_id, tree_hash
 
 
+def caddy_fixture_dockerfile() -> str:
+    # The pinned upstream image sets cap_net_bind_service on the binary.
+    # Remove the file capability in the isolated derivative instead of adding
+    # a capability to the non-root runtime. No network/package install needed.
+    return (
+        f"FROM {_CADDY}\n"
+        "USER 0:0\n"
+        "RUN setcap -r /usr/bin/caddy && test -z \"$(getcap /usr/bin/caddy)\"\n"
+    )
+
+
+def build_caddy_fixture(root: Path, fixture: str, upstream_id: str) -> str:
+    directory = root / "caddy-image"
+    directory.mkdir(mode=0o700)
+    (directory / "Dockerfile").write_text(caddy_fixture_dockerfile())
+    iidfile = root / "caddy.iid"
+    invoke([
+        "build", "--pull=false", "--network=none", "--iidfile", str(iidfile),
+        "--tag", fixture + ":caddy",
+        "--label", "medievol.g5.edge-fixture=" + fixture,
+        "--label", "medievol.g5.caddy-upstream-id=" + upstream_id,
+        str(directory),
+    ], timeout=180)
+    image_id = iidfile.read_text().strip()
+    row = image_inspect(image_id)
+    labels = row.get("Config", {}).get("Labels", {})
+    if (not _IMAGE_ID.fullmatch(image_id) or row.get("Id") != image_id
+            or labels.get("medievol.g5.edge-fixture") != fixture
+            or labels.get("medievol.g5.caddy-upstream-id") != upstream_id):
+        raise FixtureError("derived Caddy image identity mismatch")
+    return image_id
+
+
 def config_bundle(repo: Path, directory: Path) -> dict[str, tuple[Path, str]]:
     source_caddy = (repo / "Caddyfile").read_text()
     caddy_text = source_caddy.replace("{$TLS_EMAIL}", "ci@example.invalid")
-    caddy_text = caddy_text.replace("{$PUBLIC_HOST}", ":8080")
+    caddy_text = caddy_text.replace("{$PUBLIC_HOST}", "http://:8080")
     if caddy_text.count("reverse_proxy nginx:80") != 1:
         raise FixtureError("unexpected Caddy route source")
     caddy_text = caddy_text.replace("reverse_proxy nginx:80", "reverse_proxy nginx:8080")
@@ -427,6 +460,16 @@ def write_status(fixture: str, service: str, image_id: str, network: str,
     return container_id, contract
 
 
+def read_process_file(contract: ContainerContract, name: str) -> bytes:
+    if name not in {"cmdline", "status", "mountinfo"}:
+        raise FixtureError("unexpected process evidence path")
+    try:
+        return invoke(["exec", contract.container_id, "cat", "/proc/1/" + name],
+                      binary=True).stdout
+    except FixtureError as exc:
+        raise FixtureError(f"{contract.service} PID 1 {name} unavailable: {exc}") from exc
+
+
 def inspect_contract(contract: ContainerContract, network_id: str,
                      *, check_network_name: str | None = None) -> None:
     if contract.network_id != network_id:
@@ -434,13 +477,13 @@ def inspect_contract(contract: ContainerContract, network_id: str,
             **{**contract.__dict__, "network_id": network_id},
         )
     row = json.loads(run(["inspect", "--type", "container", contract.container_id]))[0]
-    command_line = invoke(["exec", contract.container_id, "cat", "/proc/1/cmdline"],
-                          binary=True).stdout
-    status = invoke(["exec", contract.container_id, "cat", "/proc/1/status"],
-                    binary=True).stdout.decode("ascii", errors="replace")
+    if row.get("State", {}).get("Running") is not True:
+        raise FixtureError(f"{contract.service} exited before runtime verification "
+                           f"(exit {row.get('State', {}).get('ExitCode', 'unknown')})")
+    command_line = read_process_file(contract, "cmdline")
+    status = read_process_file(contract, "status").decode("ascii", errors="replace")
     verify_container(row, contract, command_line, status)
-    mountinfo = invoke(["exec", contract.container_id, "cat", "/proc/1/mountinfo"],
-                       binary=True).stdout.decode("ascii", errors="strict")
+    mountinfo = read_process_file(contract, "mountinfo").decode("ascii", errors="strict")
     verify_tmpfs_mountinfo(mountinfo, contract)
     if check_network_name:
         network = json.loads(run(["network", "inspect", check_network_name]))[0]
@@ -716,10 +759,11 @@ def main() -> int:
 
             run(["pull", _CADDY], timeout=300)
             run(["pull", _NGINX], timeout=300)
-            caddy_image = image_inspect(_CADDY)["Id"]
+            caddy_upstream = image_inspect(_CADDY)["Id"]
             nginx_image = image_inspect(_NGINX)["Id"]
-            if not _IMAGE_ID.fullmatch(caddy_image) or not _IMAGE_ID.fullmatch(nginx_image):
+            if not _IMAGE_ID.fullmatch(caddy_upstream) or not _IMAGE_ID.fullmatch(nginx_image):
                 raise FixtureError("proxy images are not content identified")
+            caddy_image = build_caddy_fixture(root, fixture, caddy_upstream)
             backend_image, backend_tree = build_app_image(
                 repo, "backend", fixture, fixture + ":backend", root / "backend.iid", source_revision,
             )
@@ -852,7 +896,9 @@ def main() -> int:
                 "docker_server_version": revision,
                 "network_id": network_id,
                 "images": {
-                    "caddy": {"reference": _CADDY, "image_id": caddy_image},
+                    "caddy": {"reference": _CADDY, "upstream_image_id": caddy_upstream,
+                              "image_id": caddy_image,
+                              "derivation": "remove binary file capability"},
                     "nginx": {"reference": _NGINX, "image_id": nginx_image},
                     "backend": {"image_id": backend_image, "source_tree_sha256": backend_tree},
                     "frontend": {"image_id": frontend_image, "source_tree_sha256": frontend_tree},

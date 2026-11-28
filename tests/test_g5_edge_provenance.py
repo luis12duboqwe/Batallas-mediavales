@@ -601,3 +601,24 @@ def test_socket_probe_invalid_token_rejects_admission():
     assert _run_socket_handshake(_VALID_ACCEPT, packets=[_REJECTION], token_value="bad") == (
         "rejected", {"message": "authentication failed"},
     )
+
+
+def test_caddy_derivation_keeps_pinned_base_and_removes_file_capability():
+    from ops.ci_g5_edge_provenance import _CADDY, caddy_fixture_dockerfile
+
+    recipe = caddy_fixture_dockerfile()
+    assert recipe.splitlines()[0] == "FROM " + _CADDY
+    assert "setcap -r /usr/bin/caddy" in recipe
+    assert 'test -z "$(getcap /usr/bin/caddy)"' in recipe
+    assert "apk add" not in recipe
+
+
+def test_caddy_runtime_retains_no_added_capabilities(monkeypatch):
+    calls = []
+    monkeypatch.setattr("ops.ci_g5_edge_provenance.run",
+                        lambda args, **kwargs: calls.extend(args) or CONTAINER_ID)
+    _, contract = write_status(FIXTURE, "caddy", IMAGE_ID, FIXTURE)
+    assert "--cap-drop=ALL" in calls
+    assert not any(arg.startswith("--cap-add") for arg in calls)
+    assert "--user" in calls and contract.uid == 10001
+    assert "--read-only" in calls and "--security-opt=no-new-privileges:true" in calls
