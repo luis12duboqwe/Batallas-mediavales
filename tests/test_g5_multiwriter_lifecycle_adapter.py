@@ -236,3 +236,23 @@ def test_source_observer_refuses_non_hosted_and_wrong_adapter(monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     with pytest.raises(StateError, match="original multiwriter source"):
         observe_source(object())
+
+
+@pytest.mark.parametrize("after,expected", [
+    ({"level": 2, "queue": {"id": 5, "target_level": 3, "paid_cost": {"wood": 4}}},
+     "uncommitted job rolled back; queued request retained"),
+    ({"level": 3, "queue": None}, "job completed atomically before drain"),
+    ({"level": 2, "queue": None}, None),
+    ({"level": 3, "queue": {"id": 5, "target_level": 3, "paid_cost": {"wood": 4}}}, None),
+    ({"level": 2, "queue": {"id": 5, "target_level": 3, "paid_cost": {"wood": 9}}}, None),
+    ({"level": 4, "queue": None}, None),
+    ({"level": None, "queue": None}, None),
+])
+def test_inflight_queue_outcomes_are_atomic_and_preserve_exact_request(after, expected):
+    from ops.ci_g5_multiwriter_lifecycle import classify_building_result
+    before = {"level": 2, "queue": {"id": 5, "target_level": 3, "paid_cost": {"wood": 4}}}
+    if expected is None:
+        with pytest.raises(StateError, match="partial or unexpected"):
+            classify_building_result(before, after, 2, 3)
+    else:
+        assert classify_building_result(before, after, 2, 3) == expected

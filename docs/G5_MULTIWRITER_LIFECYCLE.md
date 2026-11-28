@@ -123,3 +123,7 @@ relajar el gate exacto.
 El ensayo conjunto debe ejecutarse únicamente sobre la base de integración,
 en Docker local desechable de GitHub-hosted CI. Sin esa evidencia no hay
 resultado integral PASS ni autorización de activación.
+
+## Integración — prueba real de trabajo en vuelo (CI pendiente)
+
+En esta rama aislada se añade un hook opcional al fixture #239; su modo por defecto no cambia. La prueba crea una segunda mejora por HTTP, bloquea la fila de almacén en una transacción de mantenimiento exclusivamente sintética, adelanta el vencimiento y observa `pg_stat_activity` con IP de una de las dos réplicas worker, transacción activa, espera de lock y `pg_blocking_pids` apuntando al titular exacto. Revalida el PID antes de activar el fence SQL. El fence puede terminar primero al titular o al worker; ambos resultados atómicos son válidos (cola original preservada o nivel incrementado y cola consumida). Se rechazan estados parciales y se exige que el testigo del snapshot conserve el estado cerrado de fuente. No demuestra aún restore de la fuente ni reapertura integral. Se añade regresión focalizada y se activa el ensayo real en el workflow de esta rama. No trasladar este hook a main sin revisión.

@@ -259,6 +259,7 @@ class Preparation:
         self.edge = EdgeAdmission(request.host_root, request.compose_project, nginx, run, probe)
         self.sql = Pg15PersistentFence(Pg15FenceTarget(DATABASE, APP, ADMIN), admin)
         self.docker = DockerWriterFence(request.compose_project, run)
+        self.in_flight = None
 
     def replicas(self):
         if checked_ids(self.request.compose_project) != self.ids:
@@ -302,6 +303,8 @@ class Preparation:
         if inventory(self.request.compose_project, next(iter(self.records["replicas"].values()))["image"],
                      self.replicas()) != self.records:
             raise StateError("replica inventory changed before fencing")
+        if self.in_flight is not None:
+            self.in_flight.assert_waiting()
         self.sql.engage()
 
     def stop_writers(self):
@@ -404,7 +407,7 @@ def cleanup(project, network, ids):
     run(["network", "rm", network])
 
 
-def run_case(workspace):
+def run_case(workspace, *, in_flight=False):
     require_hosted()
     sha = checkout_sha()
     base = Path(workspace)
@@ -433,6 +436,7 @@ def run_case(workspace):
     network = None
     ids = set()
     client = None
+    flight = None
     image = None
     tag = None
     network_attempted = False
@@ -566,10 +570,22 @@ def run_case(workspace):
         request = PreparationRequest(str(host), str(backups), "ci-" + uuid4().hex,
                                      "a" * 40, sha, project, DATABASE)
         port = Preparation(request, database, nginx, ids.copy(), admin, receipt, records, client, network)
+        if in_flight:
+            # Integration-only experiment. No change to the default #239 rehearsal.
+            from ops.ci_g5_multiwriter_lifecycle import InFlightBuilding
+            user, token, city, url, previous_level = players[0]
+            queued = call(url, "upgrade", {"world": world, "city": city, "token": token,
+                                          "building": "warehouse"})
+            flight = InFlightBuilding(admin, database, int(city), int(queued["id"]),
+                                      int(previous_level), int(queued["target_level"]),
+                                      (addresses["worker1"], addresses["worker2"]))
+            flight.start()
+            port.in_flight = flight
         manifest = G5Preparation().prepare(request, port)
         if manifest.phase is not Phase.PREPARED:
             raise StateError("PREPARED was not persisted")
         port.verify_drain()
+        flight_result = flight.closed_result() if flight is not None else None
         with CutoverStore(str(host)).verify_restore_allowed(manifest.identity, str(backups)) as fd:
             with os.fdopen(os.dup(fd), "rb") as stream:
                 archive = stream.read()
@@ -580,7 +596,13 @@ def run_case(workspace):
         if admin.sql(f'SELECT "read" FROM messages WHERE id={mid};',
                      "multiwriter_snapshot_probe") != "t":
             raise StateError("snapshot lost committed GET side effect")
+        if flight is not None:
+            flight.assert_witness(flight_result, "multiwriter_snapshot_probe")
+            print("actual worker transaction observed before SQL fence; "
+                  + flight_result["outcome"] + "; snapshot matches closed source")
         for user, _, city, _, level in players:
+            if flight is not None and city == flight.city:
+                level = flight_result["state"]["level"]
             if admin.sql(
                 f"SELECT count(*) FROM cities c JOIN buildings b ON b.city_id=c.id "
                 f"WHERE c.id={city} AND c.owner_id={user} AND c.world_id={world} "
@@ -657,6 +679,8 @@ def run_case(workspace):
               "snapshot player/GET/worker writes, restart and added-replica rejection; "
               "rollback NOT tested; NO-GO")
     finally:
+        if flight is not None:
+            flight.close()
         if client is not None and client.poll() is None:
             client.kill()
             client.wait(timeout=10)
