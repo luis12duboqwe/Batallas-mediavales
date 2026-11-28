@@ -234,6 +234,38 @@ def seed_synthetic(fixture):
             "application write not confirmed")
 
 
+def classify_outcome(scenario, port, error):
+    """Bind each injected scenario to its own observed outcome, not merely a closed phase."""
+    if isinstance(error, RecoveryRequired):
+        require(scenario in {"synthetic", "historical"}
+                and str(error) == "migration rejected; previous data restored, writers remain closed"
+                and port.restored and port.previous_data_matches
+                and port.previous_hash is not None
+                and port.restored_hash == port.previous_hash
+                and port.fixture.inventory() == port.baseline,
+                "unexpected recovery outcome")
+        return "exact_restore_verified"
+    if isinstance(error, RehearsalError):
+        if scenario == "restore-failure":
+            require(str(error) == "fixture restore transaction rejected"
+                    and not port.restored and port.candidate is not None
+                    and port.fixture.inventory() == port.candidate,
+                    "unexpected restore failure")
+            return "restore_failed_candidate_retained"
+        require(scenario == "drift" and str(error) == "candidate catalog/data drift"
+                and not port.restored and port.drift_inventory is not None
+                and port.fixture.inventory() == port.drift_inventory,
+                "unexpected drift outcome")
+        return "drift_refused_without_mutation"
+    require(isinstance(error, StateError) and scenario == "historical"
+            and str(error) == "previous release recovery could not be verified"
+            and port.restored and port.previous_data_matches
+            and port.previous_hash is not None and port.restored_hash is not None
+            and port.restored_hash != port.previous_hash,
+            "unexpected lifecycle failure")
+    return "historical_exact_catalog_barrier_pending"
+
+
 def run_case(image, workspace, scenario):
     fixture = Fixture(image)
     expected = None
@@ -260,28 +292,10 @@ def run_case(image, workspace, scenario):
                                   drift=scenario == "drift")
         try:
             G5Lifecycle().execute(request, port)
-        except RecoveryRequired:
-            require(scenario != "restore-failure" and port.restored
-                    and port.restored_hash == port.previous_hash,
-                    "unexpected recovery outcome")
-            outcome = "exact_restore_verified"
-        except RehearsalError as error:
-            if scenario == "restore-failure":
-                require(str(error) == "fixture restore transaction rejected",
-                        "unexpected restore failure")
-                outcome = "restore_failed_candidate_retained"
-            else:
-                require(scenario == "drift" and str(error) == "candidate catalog/data drift"
-                        and fixture.inventory() == port.drift_inventory,
-                        "unexpected drift outcome")
-                outcome = "drift_refused_without_mutation"
-        except StateError:
-            require(scenario == "historical" and port.restored
-                    and port.previous_data_matches
-                    and port.restored_hash is not None
-                    and port.restored_hash != port.previous_hash,
-                    "unexpected lifecycle failure")
-            outcome = "historical_exact_catalog_barrier_pending"
+        except (RecoveryRequired, RehearsalError, StateError) as error:
+            outcome = classify_outcome(scenario, port, error)
+        else:
+            raise RehearsalError("unexpected successful lifecycle completion")
         require(CutoverStore(str(host)).show().phase is Phase.RECOVERY_REQUIRED,
                 "recovery phase missing")
         port.verify_drain()

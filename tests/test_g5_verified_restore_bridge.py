@@ -212,3 +212,53 @@ def test_historical_image_built_from_exact_git_tree(monkeypatch):
     monkeypatch.setattr(bridge, "docker", docker)
     assert bridge.build_historical_image("a" * 40) == image
     assert calls[0][-2:] == ["--format=tar", "a" * 40 + ":batalla_medieval_backend"]
+
+
+@pytest.mark.parametrize("scenario,kind,expected", [
+    ("synthetic", "exact", "exact_restore_verified"),
+    ("historical", "exact", "exact_restore_verified"),
+    ("historical", "historical", "historical_exact_catalog_barrier_pending"),
+    ("drift", "drift", "drift_refused_without_mutation"),
+    ("restore-failure", "failure", "restore_failed_candidate_retained"),
+    ("drift", "exact", None),
+    ("restore-failure", "exact", None),
+    ("synthetic", "drift", None),
+    ("historical", "failure", None),
+    ("synthetic", "historical", None),
+    ("historical", "unrelated", None),
+    ("drift", "drift-overwritten", None),
+    ("restore-failure", "failure-overwritten", None),
+    ("synthetic", "exact-missing-hash", None),
+    ("synthetic", "exact-data-changed", None),
+])
+def test_scenario_outcome_cannot_pass_wrong_or_overwritten_result(scenario, kind, expected):
+    from types import SimpleNamespace
+
+    baseline, candidate, drift = {"rows": "old"}, {"rows": "new"}, {"rows": "drift"}
+    port = SimpleNamespace(
+        baseline=baseline, candidate=candidate, drift_inventory=drift,
+        restored=True, previous_data_matches=True, previous_hash="original",
+        restored_hash="original", fixture=SimpleNamespace(inventory=lambda: baseline),
+    )
+    error = RecoveryRequired("migration rejected; previous data restored, writers remain closed")
+    if kind in {"historical", "unrelated"}:
+        port.restored_hash = "different"
+        error = StateError("previous release recovery could not be verified" if kind == "historical"
+                           else "unrelated barrier failure")
+    elif kind.startswith("drift"):
+        port.restored = False
+        port.fixture.inventory = lambda: drift if kind == "drift" else baseline
+        error = RehearsalError("candidate catalog/data drift")
+    elif kind.startswith("failure"):
+        port.restored = False
+        port.fixture.inventory = lambda: candidate if kind == "failure" else baseline
+        error = RehearsalError("fixture restore transaction rejected")
+    elif kind == "exact-missing-hash":
+        port.previous_hash = port.restored_hash = None
+    elif kind == "exact-data-changed":
+        port.fixture.inventory = lambda: candidate
+    if expected is None:
+        with pytest.raises(RehearsalError, match="unexpected"):
+            bridge.classify_outcome(scenario, port, error)
+    else:
+        assert bridge.classify_outcome(scenario, port, error) == expected
