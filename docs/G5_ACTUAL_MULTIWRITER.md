@@ -1,8 +1,6 @@
-# G5 — drenaje multiinstancia real: bloqueado
+# G5 — preparación multiinstancia real: evidencia parcial
 
-**NO-GO. No se ha ejecutado ni implementado el ensayo integral solicitado.**
-Este documento y las pruebas focalizadas describen límites verificables de
-reutilización; no constituyen evidencia de drenaje, rollback ni RPO=0.
+**NO-GO.** El laboratorio no certifica rollback, adopción ni RPO=0.
 Sin VPS, datos reales, cambios de producción, activación ni reapertura beta.
 
 ## Inventario de cobertura
@@ -55,6 +53,51 @@ la prueba anterior junto con `tests/test_g5_actual_reopen_receipt.py` y
 `tests/test_g5_cutover_lifecycle.py` produjo **63 passed**. No se ejecutó
 un laboratorio real ni se verificó una imagen backend en este HEAD.
 
+## Laboratorio independiente
+
+Ejecutar únicamente en un runner GitHub alojado, desde el checkout deseado,
+con Docker local e imágenes PG15 y Nginx disponibles:
+
+```sh
+WORKSPACE_PRIVADO="$(mktemp -d)"
+chmod 700 "$WORKSPACE_PRIVADO"
+python -m ops.ci_g5_actual_multiwriter "$WORKSPACE_PRIVADO"
+```
+
+El laboratorio construye la imagen backend con `git archive` del HEAD, valida
+su ID y etiqueta de revisión y ejecuta dos backends y dos workers con esa
+misma imagen. Utiliza PG15 y una red interna desechable sin puertos publicados;
+los roles, credenciales y jugadores son sintéticos. Nginx apunta al primer
+backend; las escrituras y Socket.IO autenticado también se ejercitan
+directamente en cada backend dentro de la red, no se afirma balanceo Nginx.
+
+Se crean colas por HTTP, se adelanta exclusivamente su deadline sintético y
+se comprueba su consumo por procesos worker reales. No se atribuye cada
+trabajo a una réplica individual ni se afirma haber observado un job en vuelo.
+Un GET autenticado marca un mensaje como leído. Un socket autenticado existente
+se comprueba vivo tras cerrar admisión y se observa su desconexión al parar
+escritores. El coordinador aplica fences existentes de Nginx, SQL y Docker;
+comprueba sesiones y transacciones preparadas, rechazo explícito de login y
+recibo versionado por ID de las cuatro réplicas antes y después del dump.
+
+El descriptor del snapshot verificado se usa para restaurar una **base
+testigo separada**, donde se comprueban el GET, ciudades y edificios
+confirmados. Esto no es rollback de la fuente. Tras PREPARED se inyectan
+reinicio del backend original y creación de una réplica extra, y se exige
+detectar deriva, conservar las barreras y rechazar un registro HTTP. La
+limpieza solo elimina identidades conocidas; un inventario ambiguo conserva
+el directorio y requiere conciliación. No se prueba una carrera exhaustiva,
+exclusión de administradores externos ni recuperación de crash.
+
+Pruebas focalizadas:
+
+```sh
+python -m pytest --noconftest -o addopts='' \
+  tests/test_g5_actual_multiwriter_receipt.py \
+  tests/test_g5_actual_multiwriter_guards.py \
+  tests/test_g5_actual_multiwriter_blockers.py tests/test_g5_docker_writer_fence.py
+```
+
 ## Interfaz necesaria para continuar
 
 Un adaptador nuevo y revisado debe conservar un inventario inmutable por ID
@@ -68,10 +111,7 @@ la reapertura requiere COMMITTED durable. La comparación de esquema no debe
 debilitar el gate existente; cualquier equivalencia pendiente se resuelve
 independientemente antes de afirmar adopción.
 
-Quedan pendientes la imagen construida desde HEAD exacto y verificada por ID,
-guard hosted-only, PG15 y red interna sin puertos, tráfico autenticado a dos
-backends y dos workers reales, GET con efecto lateral, trabajos en vuelo,
-carreras y reinicios, ausencia de sesiones/transacciones preparadas, limpieza
-por identidad y ejecución completa de rollback/commit. Deben registrarse SHA,
-resultados reales y límites; nunca sustituir actividad del worker por SQL
-directo ni tratar la ausencia de esa evidencia como éxito.
+Quedan pendientes la ejecución de rollback/commit sobre el mismo snapshot,
+la equivalencia de catálogo y pruebas adicionales de trabajos en vuelo,
+carreras y fallos. Nunca sustituir actividad del worker por SQL directo ni
+tratar la ausencia de esa evidencia como éxito.
