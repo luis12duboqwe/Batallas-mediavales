@@ -128,3 +128,7 @@ Quedan pendientes la ejecución de rollback/commit sobre el mismo snapshot,
 la equivalencia de catálogo y pruebas adicionales de trabajos en vuelo,
 carreras y fallos. Nunca sustituir actividad del worker por SQL directo ni
 tratar la ausencia de esa evidencia como éxito.
+
+## Validación alojada
+
+Se añade un ensayo obligatorio de esta evidencia parcial al job G5 operations recovery en la rama de revisión. Debe alcanzar PREPARED con procesos reales y limpiar el fixture; no acredita rollback ni RPO=0. CI del nuevo HEAD pendiente. PR listo para revisión únicamente para ejecutar el guard de CI existente; no fusionar ni certificar hasta revisión de alcance y resultados.

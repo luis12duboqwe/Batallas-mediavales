@@ -413,6 +413,18 @@ jobs:
         env:
           CI: "true"
         run: python3 -m ops.ci_g5_integrated_runtime
+      - name: Rehearse actual multiwriter drain and closed snapshot (partial G5)
+        timeout-minutes: 25
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          docker pull postgres:15-alpine
+          docker pull nginx:alpine
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-multiwriter.XXXXXX")"
+          chmod 700 "$workspace"
+          python3 -m ops.ci_g5_actual_multiwriter "$workspace"
+          rmdir "$workspace"
 
   images:
     name: Container images
