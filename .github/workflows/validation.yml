@@ -413,6 +413,16 @@ jobs:
         env:
           CI: "true"
         run: python3 -m ops.ci_g5_integrated_runtime
+      - name: Rehearse verified-FD restore bridge on disposable PG15 (partial G5)
+        timeout-minutes: 25
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          docker pull postgres:15-alpine
+          for scenario in synthetic restore-failure drift historical; do
+            python3 -m ops.ci_g5_verified_restore_bridge --scenario "$scenario"
+          done
 
   images:
     name: Container images

@@ -87,3 +87,7 @@ durable del objetivo y evidencia independiente de backup y restauración.
 Debe conservar el contrato de FD del ciclo y el gate exacto del planner. Este
 ensayo no modifica ni sustituye esos componentes, no prueba recuperación tras
 caída del proceso y no resuelve la equivalencia histórica de #236.
+
+## Validación alojada
+
+La rama de revisión incorpora los cuatro escenarios reales al job G5 operations recovery. La ejecución debe terminar con las barreras cerradas y sin autorización de producción; el caso histórico conserva el hash exacto como bloqueo si difiere. CI del nuevo HEAD pendiente. PR listo para revisión exclusivamente para ejecutar CI; no constituye autorización de merge ni certificación.
