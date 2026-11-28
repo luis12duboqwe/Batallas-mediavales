@@ -1,12 +1,15 @@
 from datetime import datetime, timedelta, timezone
 import threading
+import time
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import text
 
-from app import models
+from app import models, schemas
 from app.database import SessionLocal, engine
 from app.services import alliance as alliance_service
+from app.services import community as community_service
 from app.services import diplomacy
 from app.services import world_lifecycle
 
@@ -67,6 +70,75 @@ def test_diplomacy_cannot_be_cancelled_after_world_is_paused(db_session):
 
     assert exc.value.status_code == 409
     assert db_session.query(models.Diplomacy).filter_by(id=relation.id).one().status == "ally"
+
+
+@pytest.mark.parametrize("operation", ["request", "accept", "cancel"])
+@pytest.mark.parametrize("actor_rank", [schemas.RANK_MEMBER, 4])
+def test_diplomacy_revalidates_actor_capability_after_pair_lock(
+    db_session,
+    user,
+    operation,
+    actor_rank,
+):
+    world = db_session.query(models.World).first()
+    actor = models.User(
+        username=f"g7_diplomacy_actor_{operation}",
+        email=f"g7-diplomacy-actor-{operation}@example.com",
+        hashed_password="placeholder",
+        is_verified=True,
+    )
+    target_leader = models.User(
+        username=f"g7_diplomacy_target_{operation}",
+        email=f"g7-diplomacy-target-{operation}@example.com",
+        hashed_password="placeholder",
+        is_verified=True,
+    )
+    db_session.add_all([actor, target_leader])
+    db_session.commit()
+    source = _alliance(db_session, world, user, actor)
+    target = _alliance(db_session, world, target_leader, actor)
+    (
+        db_session.query(models.AllianceMember)
+        .filter(models.AllianceMember.user_id == actor.id)
+        .update({models.AllianceMember.rank: actor_rank})
+    )
+    db_session.commit()
+    relation = diplomacy.request_relation(
+        db_session,
+        source.id,
+        target.id,
+        "nap",
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        if operation == "request":
+            diplomacy.request_relation(
+                db_session,
+                source.id,
+                target.id,
+                "ally",
+                actor_user_id=actor.id,
+            )
+        elif operation == "accept":
+            diplomacy.accept_relation(
+                db_session,
+                target.id,
+                relation.id,
+                actor_user_id=actor.id,
+            )
+        else:
+            diplomacy.cancel_relation(
+                db_session,
+                source.id,
+                relation.id,
+                actor_user_id=actor.id,
+            )
+
+    assert exc.value.status_code == 403
+    assert (
+        db_session.query(models.Diplomacy).filter_by(id=relation.id).one().status
+        == "pending_nap"
+    )
 
 
 def test_alliance_invitation_is_rejected_when_world_is_paused(db_session, user):
@@ -1148,6 +1220,227 @@ def test_concurrent_duplicate_invitations_return_one_domain_conflict(db_session,
         .count()
         == 1
     )
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql",
+    reason="Diplomacy/leadership lock ordering requires PostgreSQL",
+)
+@pytest.mark.parametrize("operation", ["request", "accept", "cancel"])
+def test_diplomacy_world_lock_precedes_leadership_transfer(
+    db_session,
+    user,
+    operation,
+):
+    from sqlalchemy import event
+
+    world = db_session.query(models.World).first()
+    transfer_target = models.User(
+        username=f"g7_diplomacy_transfer_target_{operation}",
+        email=f"g7-diplomacy-transfer-target-{operation}@example.com",
+        hashed_password="placeholder",
+        is_verified=True,
+    )
+    other_leader = models.User(
+        username=f"g7_diplomacy_other_leader_{operation}",
+        email=f"g7-diplomacy-other-leader-{operation}@example.com",
+        hashed_password="placeholder",
+        is_verified=True,
+    )
+    db_session.add_all([transfer_target, other_leader])
+    db_session.flush()
+    source = _alliance(db_session, world, user, transfer_target)
+    target_alliance = _alliance(db_session, world, other_leader)
+    relation = None
+    if operation in {"accept", "cancel"}:
+        relation = diplomacy.request_relation(
+            db_session,
+            source.id,
+            target_alliance.id,
+            "ally",
+        )
+    db_session.commit()
+
+    world_id = world.id
+    source_id = source.id
+    target_id = target_alliance.id
+    transfer_target_member_id = (
+        db_session.query(models.AllianceMember.id)
+        .filter_by(alliance_id=source_id, user_id=transfer_target.id)
+        .scalar()
+    )
+    relation_id = relation.id if relation is not None else None
+    transfer_world_locked = threading.Event()
+    diplomacy_waiting_for_world = threading.Event()
+    release_transfer = threading.Event()
+    results = []
+    errors = []
+    result_lock = threading.Lock()
+    backend_pids = {}
+
+    def observe_transfer_world_lock(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        if (
+            threading.current_thread().name == "g7-leadership-transfer"
+            and "worlds" in statement.lower()
+            and "for update" in statement.lower()
+        ):
+            transfer_world_locked.set()
+            if not release_transfer.wait(timeout=5):
+                raise TimeoutError("test did not release leadership world lock")
+
+    def observe_diplomacy_world_lock(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        if (
+            threading.current_thread().name == "g7-diplomacy-writer"
+            and "worlds" in statement.lower()
+            and "for update" in statement.lower()
+        ):
+            diplomacy_waiting_for_world.set()
+
+    def run_transfer():
+        session = SessionLocal()
+        try:
+            backend_pids["transfer"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar_one()
+            community_service.transfer_leadership(
+                session,
+                source_id,
+                user.id,
+                transfer_target_member_id,
+            )
+            with result_lock:
+                results.append("transferred")
+        except Exception as exc:
+            session.rollback()
+            with result_lock:
+                errors.append(exc)
+        finally:
+            session.close()
+
+    def run_diplomacy():
+        session = SessionLocal()
+        try:
+            backend_pids["diplomacy"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar_one()
+            if operation == "request":
+                result = diplomacy.request_relation(
+                    session,
+                    source_id,
+                    target_id,
+                    "nap",
+                    actor_user_id=user.id,
+                )
+            elif operation == "accept":
+                result = diplomacy.accept_relation(
+                    session,
+                    target_id,
+                    relation_id,
+                    actor_user_id=other_leader.id,
+                )
+            else:
+                result = diplomacy.cancel_relation(
+                    session,
+                    source_id,
+                    relation_id,
+                    actor_user_id=user.id,
+                )
+            with result_lock:
+                results.append(
+                    result.status if hasattr(result, "status") else result["detail"]
+                )
+        except Exception as exc:
+            session.rollback()
+            with result_lock:
+                errors.append(exc)
+        finally:
+            session.close()
+
+    event.listen(engine, "after_cursor_execute", observe_transfer_world_lock)
+    event.listen(engine, "before_cursor_execute", observe_diplomacy_world_lock)
+    transfer_thread = threading.Thread(
+        target=run_transfer,
+        name="g7-leadership-transfer",
+    )
+    diplomacy_thread = None
+    try:
+        transfer_thread.start()
+        assert transfer_world_locked.wait(timeout=5), "transfer did not lock world first"
+        diplomacy_thread = threading.Thread(
+            target=run_diplomacy,
+            name="g7-diplomacy-writer",
+        )
+        diplomacy_thread.start()
+        assert diplomacy_waiting_for_world.wait(
+            timeout=5
+        ), "diplomacy did not request world lock first"
+        deadline = time.monotonic() + 5
+        with engine.connect() as observer:
+            while True:
+                waiting_on_transfer = observer.execute(
+                    text(
+                        """
+                        SELECT wait_event_type = 'Lock'
+                            AND :transfer_pid = ANY(pg_blocking_pids(pid))
+                        FROM pg_stat_activity
+                        WHERE pid = :diplomacy_pid
+                          AND query ILIKE '%worlds%'
+                        """
+                    ),
+                    {
+                        "diplomacy_pid": backend_pids["diplomacy"],
+                        "transfer_pid": backend_pids["transfer"],
+                    },
+                ).scalar_one_or_none()
+                if waiting_on_transfer:
+                    break
+                assert time.monotonic() < deadline, (
+                    "diplomacy was not observed blocked by the leadership world lock"
+                )
+    finally:
+        release_transfer.set()
+        transfer_thread.join(timeout=10)
+        if diplomacy_thread is not None:
+            diplomacy_thread.join(timeout=10)
+        event.remove(engine, "after_cursor_execute", observe_transfer_world_lock)
+        event.remove(engine, "before_cursor_execute", observe_diplomacy_world_lock)
+
+    assert not transfer_thread.is_alive(), "Leadership transfer deadlocked"
+    assert diplomacy_thread is not None
+    assert not diplomacy_thread.is_alive(), "Diplomacy operation deadlocked"
+    assert errors == []
+    assert results[0] == "transferred"
+
+    db_session.expire_all()
+    db_session.refresh(source)
+    assert source.leader_id == transfer_target.id
+    relation_query = db_session.query(models.Diplomacy).filter(
+        models.Diplomacy.alliance_a_id == source_id,
+        models.Diplomacy.alliance_b_id == target_id,
+    )
+    if operation == "request":
+        assert "pending_nap" in results
+        assert relation_query.one().status == "pending_nap"
+    elif operation == "accept":
+        assert "ally" in results
+        assert relation_query.one().status == "ally"
+    else:
+        assert "Relation cancelled" in results
+        assert relation_query.one_or_none() is None
 
 
 def test_http_alliance_chat_rechecks_membership_after_world_lock(db_session, user, monkeypatch):

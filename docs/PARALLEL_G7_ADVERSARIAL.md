@@ -2,7 +2,7 @@
 
 ## Alcance y estado
 
-Trabajo anticipado para BM-0070–0074 y G16–G18; **no es certificación G7 ni declara G7 cerrado**. Esta rama se sincronizó con `main` hasta `e06cd1b1841f8e4618e5d4bb64393cb35c6053d0`.
+Trabajo anticipado para BM-0070–0074 y G16–G18; **no es certificación G7 ni declara G7 cerrado**. Esta rama se sincronizó con `main` hasta `f481c6f8ef292c9adaadbd3ca92fe310055abcd9`.
 
 El alcance de corrección incluye los servicios de alianza/diplomacia/comunidad, los routers de mensajes privados, alianzas y chat, y el módulo adversarial nuevo `tests/test_parallel_g7_adversarial_community.py`. No se modificaron otros servicios, pruebas existentes, workflows ni configuración.
 
@@ -10,7 +10,7 @@ El alcance de corrección incluye los servicios de alianza/diplomacia/comunidad,
 
 | Grupo | Cambio y regresión |
 | --- | --- |
-| Diplomacia | Cancelar relaciones requiere el lock del mundo abierto. La cancelación en pausa devuelve HTTP 409 y conserva la relación. |
+| Diplomacia | Solicitud, aceptación y cancelación descubren el mundo por identidades escalares, toman primero el lock del ciclo de mundo y después los locks de alianzas en orden de ID; vuelven a validar alianza/relación, refrescan la membresía y revalidan el rango autorizado después del lock. Una cancelación en pausa devuelve HTTP 409 y conserva la relación. Pruebas PostgreSQL intercalan determinísticamente transferencia de liderazgo con solicitud/aceptación/cancelación. |
 | Alianzas | Creación, invitaciones, aceptación, mensajes masivos y cambios de membresía/rango exigen mundo abierto. La creación y transferencia de liderazgo toman el lock de mundo antes de bloquear usuario/alianza/membresías y vuelven a validar el estado canónico. |
 | WebSocket de chat | Cada mensaje toma el lock del mundo antes de los locks de participantes y revalida sesión/cuenta, mundo activo seleccionado, membresía, receptor y privacidad antes de escribir. Una pausa rechaza mensajes de sockets ya abiertos; el mismo socket puede enviar de nuevo tras reabrir el mundo. Mundos cerrados/archivados y receptores que dejan el mundo no reciben escrituras. Errores liberan/rollback la transacción antes de cualquier `await`. |
 | Mensaje privado | Normalización ocurre antes de mutar. El estado premium se consulta sin crearlo; un envío inválido, rechazado por pausa o que pierde la carrera de pausa no genera filas premium. El límite de bandeja se aplica por mundo/destinatario/nivel premium, retirando los mensajes más antiguos necesarios incluso si una bandeja heredada ya excedía el límite. Evicción, mensaje y notificación se guardan en una única transacción. |
@@ -25,7 +25,7 @@ La lectura de historial privado existente permanece visible a sus participantes 
 
 ## Evidencia PostgreSQL 15
 
-Se usó PostgreSQL **15.20**. El módulo adversarial y suites sociales enfocadas en esta iteración: **43 passed, 0 skipped**. Todas las suites de concurrencia PostgreSQL más el módulo adversarial: **60 passed**.
+Se usó PostgreSQL **15.20**. Los resultados de la iteración, incluidos los conteos de las nuevas intercalaciones diplomáticas, se enumeran abajo.
 
 La cobertura específica incluye:
 
@@ -39,14 +39,14 @@ La cobertura específica incluye:
 ## Pruebas ejecutadas
 
 - Módulo adversarial más suites de chat, alianza y mensajes en SQLite: **37 passed, 6 skipped**; los skips requieren locks PostgreSQL.
-- El mismo conjunto en PostgreSQL 15.20: **43 passed**.
-- Suites de concurrencia PostgreSQL (`tests/test_*concurrency*.py`) más el módulo adversarial: **60 passed**.
-- Suite backend completa en SQLite: **1573 passed, 49 skipped, 74 subtests passed**.
-- Suite backend completa en PostgreSQL 15.20: **1618 passed, 2 skipped, 2 deselected, 74 subtests passed**. Se excluyeron dos casos cuyo contrato es específicamente SQLite: la CLI exige un archivo SQLite y el test de movimiento fuerza una violación de FK que SQLite tolera.
+- Módulo adversarial más suites de diplomacia/concurrencia seleccionadas en SQLite: **28 passed, 11 skipped**; los skips requieren locks PostgreSQL.
+- Suites de concurrencia PostgreSQL (`tests/test_*concurrency*.py`) más el módulo adversarial: **70 passed**. Las tres intercalaciones de diplomacia confirman mediante `pg_blocking_pids()` que la operación espera realmente por el lock de mundo sostenido por la transferencia, antes de liberarlo.
+- Suite backend completa en PostgreSQL 15.20: **1567 passed, 5 skipped, 599 subtests passed, 91 failed, 14 errors**. La ejecución completa no quedó verde: los fallos ajenos al cambio se agrupan en pruebas G5 que rechazan ancestros temporales/configuración local inseguros, pruebas que requieren la imagen Docker local `postgres:15-alpine` ausente, un caso de auditoría que requiere SQLite, una ruta de migración mal resuelta desde este cwd y el test de movimiento cross-world que presupone el comportamiento de FK de SQLite. No se modificaron esas áreas fuera de alcance.
+- No se repitió la suite SQLite completa en esta iteración.
 - Los gates browser no se ejecutaron.
 
 No se declara G7 certificado/cerrado. El PR debe permanecer Draft hasta la validación y triage de mantenimiento.
 
 ## Revisión de mantenimiento
 
-Tras sincronizar e41a4920 se añade el módulo adversarial a la puerta PostgreSQL obligatoria. Se evita reabrir una transacción SQL por leer instancias ORM expiradas justo antes de await broadcast (capturar identificadores antes y liberar lecturas del handshake); se vuelve a comprobar membresía HTTP después del lock de mundo y se refrescan rangos en consultas de autorización. Regresiones nuevas: ausencia de transacción durante broadcast y expulsión entre consulta inicial y lock. Pendiente CI exacto y Codex; no certificación G7.
+Se añade el módulo adversarial a la puerta PostgreSQL obligatoria. Se evita reabrir una transacción SQL por leer instancias ORM expiradas justo antes de await broadcast (capturar identificadores antes y liberar lecturas del handshake); se vuelve a comprobar membresía HTTP después del lock de mundo y se refrescan rangos en consultas de autorización. Regresiones nuevas: ausencia de transacción durante broadcast y expulsión entre consulta inicial y lock. La CI alojada del commit padre `c37667b` pasó la suite de concurrencia; el job backend falló en el arranque/readiness del PostgreSQL 15 aislado durante la auditoría de privilegios, con seguimiento fuera de alcance en PR #237. La revisión local detectó que el test de intercalación debía verificar el bloqueo real de PostgreSQL, no solo el intento de ejecutar la consulta; ahora espera a que `pg_blocking_pids()` confirme el bloqueo. Pendiente CI del HEAD actualizado y revisión final; no certificación G7.

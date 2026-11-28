@@ -295,6 +295,7 @@ def request_diplomacy(
         alliance_id,
         payload.alliance_target_id,
         payload.status,
+        actor_user_id=current_user.id,
     )
 
 
@@ -309,7 +310,12 @@ def accept_diplomacy(
     current_user: models.User = Depends(get_current_user),
 ):
     _require_capability(db, alliance_id, current_user, community_service.CAP_DIPLOMACY)
-    return diplomacy_service.accept_relation(db, alliance_id, diplomacy_id)
+    return diplomacy_service.accept_relation(
+        db,
+        alliance_id,
+        diplomacy_id,
+        actor_user_id=current_user.id,
+    )
 
 
 @router.delete("/{alliance_id}/diplomacy/{diplomacy_id}")
@@ -320,4 +326,9 @@ def cancel_diplomacy(
     current_user: models.User = Depends(get_current_user),
 ):
     _require_capability(db, alliance_id, current_user, community_service.CAP_DIPLOMACY)
-    return diplomacy_service.cancel_relation(db, alliance_id, diplomacy_id)
+    return diplomacy_service.cancel_relation(
+        db,
+        alliance_id,
+        diplomacy_id,
+        actor_user_id=current_user.id,
+    )
