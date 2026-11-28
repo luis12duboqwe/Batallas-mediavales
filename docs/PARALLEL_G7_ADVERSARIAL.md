@@ -46,3 +46,7 @@ La cobertura específica incluye:
 - Los gates browser no se ejecutaron.
 
 No se declara G7 certificado/cerrado. El PR debe permanecer Draft hasta la validación y triage de mantenimiento.
+
+## Revisión de mantenimiento
+
+Tras sincronizar e41a4920 se añade el módulo adversarial a la puerta PostgreSQL obligatoria. Se evita reabrir una transacción SQL por leer instancias ORM expiradas justo antes de await broadcast (capturar identificadores antes y liberar lecturas del handshake); se vuelve a comprobar membresía HTTP después del lock de mundo y se refrescan rangos en consultas de autorización. Regresiones nuevas: ausencia de transacción durante broadcast y expulsión entre consulta inicial y lock. Pendiente CI exacto y Codex; no certificación G7.

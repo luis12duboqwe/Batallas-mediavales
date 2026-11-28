@@ -140,12 +140,13 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
+    sender_id = current_user.id
     world_id = _get_active_world_id(db, current_user)
     if world_id is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    alliance_id = _get_alliance_id(db, current_user.id, world_id)
+    alliance_id = _get_alliance_id(db, sender_id, world_id)
     receiver_id: Optional[int] = None
 
     if channel == "alliance" and not alliance_id:
@@ -162,7 +163,7 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
         except ValueError:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
-        if receiver_id == current_user.id:
+        if receiver_id == sender_id:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
         if not _user_in_world(db, receiver_id, world_id):
@@ -170,19 +171,21 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
             return
         if social_privacy.interaction_blocked(
             db,
-            current_user.id,
+            sender_id,
             receiver_id,
             world_id,
         ):
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
+    # Release handshake reads before awaiting the long-lived socket.
+    db.rollback()
     await websocket.accept()
     try:
         chat_manager.register_connection(
             websocket,
             channel=channel,
-            user_id=current_user.id,
+            user_id=sender_id,
             world_id=world_id,
             alliance_id=alliance_id,
             receiver_id=receiver_id,
@@ -209,7 +212,7 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
                 await websocket.send_json({"error": exc.detail})
                 continue
 
-            participant_ids = [current_user.id]
+            participant_ids = [sender_id]
             if channel == "private" and receiver_id is not None:
                 participant_ids.append(receiver_id)
             (
@@ -223,7 +226,7 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
 
             # Persistent sockets must revalidate their session and channel
             # authorization while holding the world lifecycle lock.
-            if not _socket_session_is_valid(db, token, current_user.id, world_id):
+            if not _socket_session_is_valid(db, token, sender_id, world_id):
                 db.rollback()
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 break
@@ -233,7 +236,7 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
                     not _user_in_world(db, receiver_id, world_id)
                     or social_privacy.interaction_blocked(
                         db,
-                        current_user.id,
+                        sender_id,
                         receiver_id,
                         world_id,
                     )
@@ -243,19 +246,19 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
                     continue
 
             if channel == "alliance" and (
-                _get_alliance_id(db, current_user.id, world_id) != alliance_id
+                _get_alliance_id(db, sender_id, world_id) != alliance_id
             ):
                 db.rollback()
                 await websocket.send_json({"error": "Alliance membership changed"})
                 continue
 
-            if not chat_manager.allow_message(current_user.id):
+            if not chat_manager.allow_message(sender_id):
                 db.rollback()
                 await websocket.send_json({"error": "Rate limit exceeded"})
                 continue
 
             chat_message = models.ChatMessage(
-                user_id=current_user.id,
+                user_id=sender_id,
                 world_id=world_id,
                 alliance_id=alliance_id if channel == "alliance" else None,
                 channel=channel,
@@ -268,7 +271,7 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
                 db.flush()
                 payload = {
                     "id": chat_message.id,
-                    "user_id": current_user.id,
+                    "user_id": sender_id,
                     "username": current_user.username,
                     "world_id": chat_message.world_id,
                     "alliance_id": chat_message.alliance_id,
@@ -294,9 +297,9 @@ async def websocket_chat(websocket: WebSocket, channel: str, db: Session = Depen
             await chat_manager.broadcast(
                 channel=channel,
                 message=payload,
-                sender_id=current_user.id,
+                sender_id=sender_id,
                 world_id=world_id,
-                alliance_id=chat_message.alliance_id,
+                alliance_id=payload["alliance_id"],
                 receiver_id=receiver_id,
                 authorized_user_ids=authorized_user_ids,
             )

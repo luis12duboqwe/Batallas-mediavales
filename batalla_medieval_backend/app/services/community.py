@@ -140,6 +140,7 @@ def transfer_leadership(
             .filter(models.AllianceMember.alliance_id == alliance_id)
             .order_by(models.AllianceMember.id.asc())
             .with_for_update()
+            .populate_existing()
             .all()
         )
         actor = next((row for row in memberships if row.user_id == actor_user_id), None)
@@ -231,9 +232,17 @@ def post_alliance_chat_message(
 ) -> models.ChatMessage:
     """Persist HTTP alliance chat in the same source of truth as WebSocket chat."""
 
-    membership = _current_membership(db, alliance_id, author.id)
-    alliance = membership.alliance
-    world_lifecycle.require_world_open_http(db, alliance.world_id)
+    # Read the immutable world identity, then authorize membership after the
+    # lifecycle lock. A concurrent kick must not leave a stale authorization.
+    world_id = (
+        db.query(models.Alliance.world_id)
+        .filter(models.Alliance.id == alliance_id)
+        .scalar()
+    )
+    if world_id is None:
+        raise HTTPException(status_code=404, detail="Alliance not found")
+    world_lifecycle.require_world_open_http(db, world_id)
+    _current_membership(db, alliance_id, author.id)
     if not chat_manager.allow_message(author.id):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -242,8 +251,8 @@ def post_alliance_chat_message(
 
     message = models.ChatMessage(
         user_id=author.id,
-        world_id=alliance.world_id,
-        alliance_id=alliance.id,
+        world_id=world_id,
+        alliance_id=alliance_id,
         channel="alliance",
         receiver_id=None,
         content=_normalize_chat_content(content),

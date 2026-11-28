@@ -701,6 +701,7 @@ def test_existing_websocket_rejects_paused_world_and_resumes_after_reopen(
     client,
     db_session,
     user,
+    monkeypatch,
 ):
     from app.routers.auth import create_access_token
     from app.services.chat_manager import chat_manager
@@ -715,6 +716,13 @@ def test_existing_websocket_rejects_paused_world_and_resumes_after_reopen(
         {"sub": user.username, "type": "access", "ver": user.auth_version}
     )
     chat_manager.last_message_at.pop(user.id, None)
+    original_broadcast = chat_manager.broadcast
+
+    async def assert_transaction_closed(*args, **kwargs):
+        assert not db_session.in_transaction(), "socket opened a DB transaction before awaiting broadcast"
+        return await original_broadcast(*args, **kwargs)
+
+    monkeypatch.setattr(chat_manager, "broadcast", assert_transaction_closed)
 
     with client.websocket_connect(f"/chat/global?token={token}") as socket:
         world.lifecycle_status = "paused"
@@ -1140,3 +1148,29 @@ def test_concurrent_duplicate_invitations_return_one_domain_conflict(db_session,
         .count()
         == 1
     )
+
+
+def test_http_alliance_chat_rechecks_membership_after_world_lock(db_session, user, monkeypatch):
+    from app.services import community as community_service
+
+    world = db_session.query(models.World).first()
+    member = models.User(username="g7_chat_kicked", email="g7-chat-kicked@example.com",
+                         hashed_password="placeholder", is_verified=True, world_id=world.id)
+    db_session.add(member)
+    db_session.flush()
+    alliance = _alliance(db_session, world, user, member)
+    original = world_lifecycle.require_world_open_http
+
+    def gate_after_membership_removal(db, world_id, **kwargs):
+        result = original(db, world_id, **kwargs)
+        # Deterministic injection of the state visible after a concurrent kick.
+        db.query(models.AllianceMember).filter_by(alliance_id=alliance.id, user_id=member.id).delete()
+        db.flush()
+        return result
+
+    monkeypatch.setattr(world_lifecycle, "require_world_open_http", gate_after_membership_removal)
+    with pytest.raises(HTTPException) as error:
+        community_service.post_alliance_chat_message(db_session, alliance.id, member, "stale member")
+    assert error.value.status_code == 403
+    assert db_session.query(models.ChatMessage).count() == 0
+    db_session.rollback()

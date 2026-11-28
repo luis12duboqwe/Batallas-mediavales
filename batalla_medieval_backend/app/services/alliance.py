@@ -44,6 +44,7 @@ def get_membership(
             models.AllianceMember.alliance_id == alliance_id,
             models.AllianceMember.user_id == user_id,
         )
+        .populate_existing()
         .first()
     )
 
