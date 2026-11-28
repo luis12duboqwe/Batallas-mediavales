@@ -268,3 +268,34 @@ def test_source_restore_refuses_missing_or_different_evidence(field):
     after[field] = None
     with pytest.raises(StateError):
         classify_restored(before, after)
+
+
+@pytest.mark.parametrize("mutation", ["none", "false", "operator", "missing", "metadata", "non_target"])
+def test_source_restore_known_index_difference_requires_typed_evidence(mutation, monkeypatch):
+    import json
+    import ops.ci_g5_multiwriter_source_restore as restore
+    from pathlib import Path
+    import runpy
+    helpers = runpy.run_path(str(Path(__file__).with_name("test_g5_catalog_equivalence_predicate.py")))
+    source, target = helpers["_evidence"](True), helpers["_evidence"](False)
+    before = {"rows": {"a": "confirmed"}, "sequences": {"s": "1:t"},
+              "database": "db", "namespace": "acl", "catalog": ("source",), "hash": "a"*64}
+    after = deepcopy(before)
+    after.update(catalog=("restored",), hash="b"*64)
+    # Isolate the typed comparison; existing split_catalog has its own tests.
+    monkeypatch.setattr(restore, "split_catalog", lambda blocks: "different" if mutation == "non_target" and blocks == after["catalog"] else "same")
+    metadata, restored_metadata = {"unique": True}, {"unique": True}
+    if mutation == "false":
+        target["index"]["predicate"] = "false"
+    elif mutation == "operator":
+        target["index"]["predicate"] = target["index"]["predicate"].replace(":opno 98", ":opno 99", 1)
+    elif mutation == "metadata":
+        restored_metadata["unique"] = False
+    kwargs = dict(source_predicate=json.dumps(source),
+                  restored_predicate=None if mutation == "missing" else json.dumps(target),
+                  source_index=metadata, restored_index=restored_metadata)
+    if mutation == "none":
+        assert restore.classify_restored(before, after, **kwargs) == "source_restored_exact_catalog_barrier_pending"
+    else:
+        with pytest.raises(StateError):
+            restore.classify_restored(before, after, **kwargs)

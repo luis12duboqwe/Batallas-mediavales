@@ -14,7 +14,9 @@ import re
 from ops.ci_g5_actual_migration import ADMIN, DATABASE
 from ops.ci_g5_actual_multiwriter import Preparation, probe
 from ops.ci_g5_full_schema_restore import canonical_schema
-from ops.ci_g5_catalog_equivalence import split_catalog
+from ops.ci_g5_catalog_equivalence import split_catalog, index_metadata, extension_inventory
+from ops.g5_catalog_equivalence import _query, compare_predicates
+from types import SimpleNamespace
 from ops.ci_g5_integrated_runtime import binary
 from ops.ci_g5_multiwriter_lifecycle import (
     PinnedBackup, observe_source, assert_same_source, require_hosted,
@@ -35,7 +37,8 @@ def quote(name):
     return '"' + name.replace('"', '""') + '"'
 
 
-def classify_restored(before, after):
+def classify_restored(before, after, *, source_predicate=None, restored_predicate=None,
+                      source_index=None, restored_index=None):
     """Report exact recovery or only the already-known catalog discrepancy.
 
     Even the known mismatch is NEVER accepted by verify_previous_readonly.
@@ -52,6 +55,12 @@ def classify_restored(before, after):
            and before["catalog"] != after["catalog"], "inconsistent catalog evidence")
     expect(split_catalog(before["catalog"]) == split_catalog(after["catalog"]),
            "unrecognized catalog drift after source restore")
+    expect(source_index is not None and source_index == restored_index,
+           "target index metadata changed or unavailable")
+    expect(isinstance(source_predicate, str) and isinstance(restored_predicate, str)
+           and compare_predicates(lambda _: source_predicate, lambda _: restored_predicate,
+                                  schema="public", index_name="uq_support_privacy_active_user_subject") is True,
+           "target predicate unsupported or changed")
     return "source_restored_exact_catalog_barrier_pending"
 
 
@@ -65,6 +74,7 @@ class SourceRestorePort:
         self.source = self.pin = self.baseline = self.candidate = None
         self.restored = self.outcome = self.flight_result = None
         self.rejected = False
+        self.source_predicate = self.source_index = self.source_extensions = None
 
     def close_admission(self):
         self.prep.close_admission()
@@ -131,10 +141,21 @@ class SourceRestorePort:
         return {"catalog": catalog, "hash": exact, "rows": rows, "sequences": states,
                 "database": db, "namespace": namespace}
 
+    def predicate_evidence(self):
+        self.check_source()
+        # Capture live source evidence before mutation, not from the restored DB.
+        fixture = SimpleNamespace(admin=SimpleNamespace(scalar=self.sql))
+        predicate = self.sql(_query("public", "uq_support_privacy_active_user_subject"))
+        metadata = index_metadata(fixture)
+        extensions = extension_inventory(fixture)
+        self.check_source()
+        return predicate, metadata, extensions
+
     def capture_snapshot(self):
         self.check_source()
         self.flight_result = self.flight.closed_result()
         self.baseline = self.inventory()
+        self.source_predicate, self.source_index, self.source_extensions = self.predicate_evidence()
         expect(self.sql(f'SELECT "read" FROM messages WHERE id={self.message_id};') == "t",
                "confirmed GET missing before snapshot")
         payload = self.dump("-Fc")
@@ -156,6 +177,8 @@ class SourceRestorePort:
         finally:
             os.close(directory)
         expect(self.inventory() == self.baseline, "source changed during snapshot")
+        expect(self.predicate_evidence() == (self.source_predicate, self.source_index, self.source_extensions),
+               "source predicate evidence changed during snapshot")
         return receipt
 
     def verify_continuity(self, identity):
@@ -211,7 +234,13 @@ class SourceRestorePort:
     def verify_previous_readonly(self, identity):
         self.verify_continuity(identity)
         self.restored = self.inventory()
-        self.outcome = classify_restored(self.baseline, self.restored)
+        restored_predicate, restored_index, restored_extensions = self.predicate_evidence()
+        expect(restored_extensions == self.source_extensions, "extension inventory changed")
+        expect(restored_index == self.source_index, "target index metadata changed")
+        self.outcome = classify_restored(self.baseline, self.restored,
+                                         source_predicate=self.source_predicate,
+                                         restored_predicate=restored_predicate,
+                                         source_index=self.source_index, restored_index=restored_index)
         expect(self.sql(f'SELECT "read" FROM messages WHERE id={self.message_id};') == "t",
                "confirmed GET not recovered")
         expect(self.flight.state() == self.flight_result["state"], "confirmed worker queue not recovered")
