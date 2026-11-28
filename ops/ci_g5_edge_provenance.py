@@ -171,23 +171,34 @@ def connect(token_value):
         opcode, packet = recv_frame(conn)
         assert opcode == 1 and packet.startswith(b"0{"), packet
         send_text(conn, "40" + json.dumps({"token": token_value}, separators=(",", ":")))
+        accepted = False
+        joined = None
         for _ in range(8):
             opcode, packet = recv_frame(conn)
             if opcode != 1:
                 raise RuntimeError("unexpected Socket.IO WebSocket opcode")
             if packet.startswith(b"44"):
+                if accepted:
+                    raise RuntimeError("namespace rejected after acceptance")
                 return "rejected", json.loads(packet[2:])
             if packet.startswith(b"40"):
-                accepted = json.loads(packet[2:])
-                if token_value != token or not accepted.get("sid"):
+                admission = json.loads(packet[2:])
+                if (accepted or token_value != token or not isinstance(admission, dict)
+                        or not isinstance(admission.get("sid"), str) or not admission["sid"]):
                     raise RuntimeError("unexpected Socket.IO namespace acceptance")
+                accepted = True
             elif packet.startswith(b"42"):
                 event = json.loads(packet[2:])
-                if event[0] == "joined":
-                    return "joined", event[1]
-                raise RuntimeError("unexpected Socket.IO event: " + str(event[0]))
+                if (token_value != token or joined is not None or not isinstance(event, list)
+                        or len(event) != 2 or event[0] != "joined"
+                        or not isinstance(event[1], dict)
+                        or event[1].get("room") != expected_room):
+                    raise RuntimeError("unexpected Socket.IO room event")
+                joined = event[1]
             else:
-                raise RuntimeError("unexpected Socket.IO packet: " + packet.decode(errors="replace"))
+                raise RuntimeError("unexpected Socket.IO packet")
+            if accepted and joined is not None:
+                return "joined", joined
         raise RuntimeError("Socket.IO server did not complete namespace admission")
 
 result, joined = connect(token)
@@ -259,9 +270,9 @@ def invoke(args: list[str], *, timeout: int = 45, check: bool = True,
             text=not binary, timeout=timeout, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise FixtureError("isolated Docker operation failed") from exc
+        raise FixtureError(f"isolated Docker {args[0]} operation failed ({type(exc).__name__})") from exc
     if check and result.returncode:
-        raise FixtureError("isolated Docker operation failed")
+        raise FixtureError(f"isolated Docker {args[0]} operation failed (exit {result.returncode})")
     return result
 
 
@@ -461,9 +472,17 @@ def assert_rejected_config(path: Path, expected_digest: str) -> None:
     read_config(path, expected_digest)
 
 
+def run_probe(backend_id: str, name: str, program: str) -> None:
+    try:
+        run(["exec", backend_id, "python", "-c", program], timeout=30)
+    except FixtureError as exc:
+        # Do not print Docker output or argv: they can contain signing keys.
+        raise FixtureError(f"{name}: {exc}") from exc
+
+
 def probe_app(backend_id: str) -> None:
-    run(["exec", backend_id, "python", "-c", _APP_PROBE], timeout=30)
-    run(["exec", backend_id, "python", "-c", _SOCKET_IO_PROBE], timeout=30)
+    run_probe(backend_id, "open HTTP/API/frontend probe", _APP_PROBE)
+    run_probe(backend_id, "authenticated Socket.IO probe", _SOCKET_IO_PROBE)
 
 
 def wait_for_edge(backend_id: str) -> None:
@@ -740,7 +759,10 @@ def main() -> int:
                 )
 
             for service, contract in contracts.items():
-                inspect_contract(contract, network_id, check_network_name=fixture)
+                try:
+                    inspect_contract(contract, network_id, check_network_name=fixture)
+                except (FixtureError, ProvenanceError) as exc:
+                    raise FixtureError(f"{service} runtime verification: {exc}") from exc
             network = json.loads(run(["network", "inspect", fixture]))[0]
             verify_network(network, network_id, fixture, set(ids.values()))
             for name, (path, digest) in configs.items():
@@ -786,15 +808,15 @@ def main() -> int:
             )
             inspect_contract(deviation_contract, network_id)
             ids["nginx_route_deviation"] = deviation_id
-            run(["exec", ids["backend"], "python", "-c", _ROUTE_DEVIATION_PROBE], timeout=30)
+            run_probe(ids["backend"], "route-deviation probe", _ROUTE_DEVIATION_PROBE)
             network = json.loads(run(["network", "inspect", fixture]))[0]
             verify_network(network, network_id, fixture, set(ids.values()))
 
             (edge / "open").rmdir()
-            run(["exec", ids["backend"], "python", "-c", _CLOSED_GATE_PROBE], timeout=30)
+            run_probe(ids["backend"], "closed-gate probe", _CLOSED_GATE_PROBE)
             (edge / "open").mkdir(mode=0o755)
-            run(["exec", ids["backend"], "python", "-c", _APP_PROBE], timeout=30)
-            run(["exec", ids["backend"], "python", "-c", _SOCKET_IO_PROBE], timeout=30)
+            run_probe(ids["backend"], "reopened HTTP/API/frontend probe", _APP_PROBE)
+            run_probe(ids["backend"], "reopened authenticated Socket.IO probe", _SOCKET_IO_PROBE)
 
             original_caddy = contracts["caddy"]
             run(["rm", "--force", ids["caddy"]])

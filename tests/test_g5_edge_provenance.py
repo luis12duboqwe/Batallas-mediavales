@@ -480,7 +480,7 @@ def test_socket_io_probe_rejects_truncated_handshake():
         _run_socket_handshake(b"Sec-WebSocket-Accept: partial", terminate=False)
 
 
-def _run_socket_handshake(headers, *, terminate=True):
+def _run_socket_handshake(headers, *, terminate=True, packets=None, token_value="fixture"):
     # Execute the actual embedded probe function, not a duplicate implementation.
     import ast
     import base64
@@ -508,20 +508,25 @@ def _run_socket_handshake(headers, *, terminate=True):
         def recv(self, count):
             return response.read(count)
 
-    frames = iter([(1, b'0{}'), (1, b'40{"sid":"fixture"}'),
-                   (1, b'42["joined",{"room":"user_1"}]')])
+    if packets is None:
+        packets = [(1, b'40{"sid":"fixture"}'), (1, b'42["joined",{"room":"user_1"}]')]
+    frames = iter([(1, b'0{}'), *packets])
+
+    def receive_frame(conn):
+        return next(frames, (1, b"unexpected"))
     scope = {
         "socket": SimpleNamespace(create_connection=lambda *a, **kw: Connection()),
         "base64": base64, "hashlib": hashlib, "json": json,
-        "recv_frame": lambda conn: next(frames),
+        "recv_frame": receive_frame,
         "send_text": lambda conn, value: None,
         "token": "fixture",
+        "expected_room": "user_1",
     }
     tree = ast.parse(_SOCKET_IO_PROBE)
     function = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == "connect")
     exec(compile(ast.Module(body=[function], type_ignores=[]), "<socket probe>", "exec"), scope)
-    return scope["connect"]("fixture")
+    return scope["connect"](token_value)
 
 
 def test_legacy_tmpfs_inspect_omission_requires_independent_runtime_evidence():
@@ -555,3 +560,44 @@ def test_unplanned_inspect_tmpfs_is_rejected_even_if_host_options_match():
     row["Mounts"].append({"Type": "tmpfs", "Destination": "/extra", "RW": True})
     with pytest.raises(ProvenanceError):
         verify_container(row, contract, cmdline, status)
+
+
+_VALID_ACCEPT = b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+_ADMISSION = (1, b'40{"sid":"fixture"}')
+_ROOM = (1, b'42["joined",{"room":"user_1"}]')
+_REJECTION = (1, b'44{"message":"authentication failed"}')
+
+
+@pytest.mark.parametrize("packets", [[_ADMISSION, _ROOM], [_ROOM, _ADMISSION]])
+def test_socket_probe_requires_both_packets_in_either_order(packets):
+    assert _run_socket_handshake(_VALID_ACCEPT, packets=packets) == (
+        "joined", {"room": "user_1"},
+    )
+
+
+def test_socket_probe_cannot_claim_join_before_rejection():
+    assert _run_socket_handshake(_VALID_ACCEPT, packets=[_ROOM, _REJECTION]) == (
+        "rejected", {"message": "authentication failed"},
+    )
+
+
+@pytest.mark.parametrize("packets", [
+    [_ROOM],
+    [_ADMISSION],
+    [_ROOM, (1, b'40{"sid":""}')],
+    [(1, b'42["joined",{"room":"user_2"}]'), _ADMISSION],
+    [_ROOM, _ROOM, _ADMISSION],
+    [_ADMISSION, _ADMISSION, _ROOM],
+    [_ADMISSION, _REJECTION],
+])
+def test_socket_probe_fails_closed_on_incomplete_or_conflicting_admission(packets):
+    with pytest.raises(RuntimeError):
+        _run_socket_handshake(_VALID_ACCEPT, packets=packets)
+
+
+def test_socket_probe_invalid_token_rejects_admission():
+    with pytest.raises(RuntimeError):
+        _run_socket_handshake(_VALID_ACCEPT, packets=[_ADMISSION, _ROOM], token_value="bad")
+    assert _run_socket_handshake(_VALID_ACCEPT, packets=[_REJECTION], token_value="bad") == (
+        "rejected", {"message": "authentication failed"},
+    )
