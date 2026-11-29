@@ -100,3 +100,7 @@ afirma certificación operacional con pruebas unitarias ni con el CI anterior.
 ## Validación alojada incorporada
 
 El mantenedor integra los once escenarios en tres pasos del job G5 operations recovery, sin alterar los gates anteriores, tras sincronizar con main 7bc45b5d2bb23e13323f0e19a9ddb38071dfff34. Pendientes de CI y revisión exacta. NO-GO.
+
+## Correcciones antes del primer CI real
+
+Se eliminó la segunda restauración de políticas, se limita el cierre de emergencia a los cuatro escritores y se deshabilitan todas sus políticas antes de detenerlos. PostgreSQL, Nginx y el cliente permanecen activos para verificar el cierre. Se conserva y comprueba la identidad de las escrituras HTTP y el resultado worker tras el fallo posterior a escritura. El hash de catálogo usa el fingerprint existente que normaliza solo el token aleatorio de pg_dump, no predicados. Se añadieron regresiones focalizadas. El run 46217583973 rechazó el evento draft en el guard de admisión; no llegó a los escenarios nuevos. CI nuevo pendiente.

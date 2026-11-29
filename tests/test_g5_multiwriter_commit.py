@@ -181,3 +181,89 @@ def test_reopen_refuses_restart_policy_drift_before_any_docker_action(monkeypatc
     with pytest.raises(StateError, match="restart policy"):
         port._assert_original_replica_configs(running=False)
     assert actions == []
+
+
+def test_catalog_hash_normalizes_only_random_dump_guard(monkeypatch):
+    port = object.__new__(commit.MultiwriterCommitPort)
+    port.database = "database"
+    def dump(token, definition="CREATE TABLE public.test (id integer);"):
+        return ("\\restrict " + token + "\n" + definition + "\n\\unrestrict " + token + "\n").encode()
+    monkeypatch.setattr(commit, "binary", lambda _: dump("a123"))
+    first = port._catalog_digest()
+    monkeypatch.setattr(commit, "binary", lambda _: dump("b456"))
+    assert port._catalog_digest() == first
+    monkeypatch.setattr(commit, "binary", lambda _: dump("b456", "CREATE TABLE public.test (id bigint);"))
+    assert port._catalog_digest() != first
+
+
+def test_restrict_only_writers_disables_all_policies_before_stopping(monkeypatch):
+    from unittest.mock import Mock
+    port = object.__new__(commit.MultiwriterCommitPort)
+    writers = {x*64: {} for x in "abcd"}
+    port.records = {"replicas": writers}
+    port.ids = set(writers) | {x*64 for x in "ef0"}
+    port.edge, port.sql, port.docker, port.admin = Mock(), Mock(), Mock(), Mock()
+    port._database_fenced = Mock()
+    port._assert_original_replica_configs = Mock()
+    port._remove_stopped_replacements = Mock()
+    port.postcommit_write = port.player_worker_verified = False
+    port.confirmed_player_write = None
+    actions = []
+    monkeypatch.setattr(commit, "run", lambda args: actions.append(args))
+    port._restrict_after_failure()
+    assert actions == ([["update", "--restart=no", cid] for cid in writers]
+                       + [["stop", "--time", "10", cid] for cid in writers])
+    port.edge.assert_closed.assert_called_once()
+    port.docker.assert_closed.assert_called_once()
+    assert port.sql.assert_closed.call_count == 2
+
+
+@pytest.mark.parametrize("scenario", ["success", "lost-response-after-write"])
+def test_reopen_restores_policies_once_and_edge_last(monkeypatch, scenario):
+    from unittest.mock import Mock
+    port = object.__new__(commit.MultiwriterCommitPort)
+    port.scenario = scenario
+    port.receipt = "/fixture/replicas.json"
+    port.request = SimpleNamespace(compose_project=PROJECT)
+    port.image_id = IMAGE
+    port.database = "db"
+    port.historical_world = 1
+    port.original_db = SimpleNamespace(connection_limit=-1)
+    port.records = {"replicas": {"a"*64: {"service": "backend"}, "b"*64: {"service": "worker"}}}
+    port.admin = Mock()
+    port.admin.sql.return_value = "Postcommit G5 confirmed"
+    for name in ("_require_commit", "verify_drain", "require_publication", "_database_open",
+                 "_assert_original_replica_configs", "_restore_exact_policies",
+                 "_open_edge_last", "_prove_authenticated_http_and_worker",
+                 "_restrict_after_failure", "_assert_confirmed_player_write", "replicas"):
+        setattr(port, name, Mock())
+    calls = []
+    for name in ("_restore_exact_policies", "_open_edge_last", "_prove_authenticated_http_and_worker"):
+        getattr(port, name).side_effect = lambda *args, name=name: calls.append(name)
+    monkeypatch.setattr(commit, "verify_receipt", lambda *args: None)
+    monkeypatch.setattr(commit, "run", lambda *args: "")
+    monkeypatch.setattr(commit, "wait_until", lambda *args: None)
+    monkeypatch.setattr(commit, "inventory", lambda *args: port.records)
+    if scenario == "success":
+        port.reopen_writers(object())
+        port._restrict_after_failure.assert_not_called()
+    else:
+        with pytest.raises(commit.InjectedFailure):
+            port.reopen_writers(object())
+        port._restrict_after_failure.assert_called_once()
+    assert calls == ["_restore_exact_policies", "_open_edge_last", "_prove_authenticated_http_and_worker"]
+
+
+@pytest.mark.parametrize("rows,queue,ok", [("1","0",True),("0","0",False),("1","1",False)])
+def test_confirmed_http_and_worker_evidence_is_required_after_failure(rows, queue, ok):
+    from unittest.mock import Mock
+    port = object.__new__(commit.MultiwriterCommitPort)
+    port.confirmed_player_write = (1, 2, 3, 4, 5)
+    port.player_worker_verified = True
+    port.admin = Mock()
+    port.admin.sql.side_effect = [rows, queue]
+    if ok:
+        port._assert_confirmed_player_write()
+    else:
+        with pytest.raises(StateError, match="confirmed HTTP or worker write"):
+            port._assert_confirmed_player_write()

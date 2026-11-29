@@ -35,6 +35,7 @@ from ops.ci_g5_edge_admission import (
     cleanup_fixture, docker_command, docker_env, expect_line, probe, run,
 )
 from ops.ci_g5_integrated_runtime import binary, ready_db, wait_until
+from ops.g5_adoption_observer import _schema_fingerprint
 from ops.g5_cutover_lifecycle import G5Lifecycle
 from ops.g5_cutover_prepare import PreparationRequest
 from ops.g5_cutover_state import CutoverStore, Phase, StateError
@@ -78,6 +79,7 @@ class MultiwriterCommitPort(Preparation):
         self.maintenance_verified = False
         self.postcommit_write = False
         self.player_worker_verified = False
+        self.confirmed_player_write = None
         self.fault_observed = None
 
     def capture_snapshot(self):
@@ -168,7 +170,7 @@ class MultiwriterCommitPort(Preparation):
         ])
         if not catalog or b"CREATE TABLE" not in catalog:
             raise StateError("candidate PostgreSQL catalog unavailable")
-        return hashlib.sha256(catalog).hexdigest()
+        return _schema_fingerprint(catalog.decode('utf-8'))
 
     def verify_candidate_readonly(self, identity):
         self._identity(identity)
@@ -437,7 +439,25 @@ class MultiwriterCommitPort(Preparation):
             "THEN 1 ELSE 0 END;",
             DATABASE,
         ) == "1", "real worker did not consume the authenticated HTTP queue")
+        self.confirmed_player_write = (user, world, city, queue_id, level)
         self.player_worker_verified = True
+
+    def _assert_confirmed_player_write(self):
+        evidence = self.confirmed_player_write
+        if evidence is None:
+            if self.player_worker_verified:
+                raise StateError("confirmed player evidence missing")
+            return
+        user, world, city, queue_id, level = evidence
+        if (not self.player_worker_verified
+                or self.admin.sql(
+                    f"SELECT count(*) FROM cities c JOIN users u ON u.id=c.owner_id "
+                    f"JOIN buildings b ON b.city_id=c.id WHERE c.id={city} "
+                    f"AND c.owner_id={user} AND c.world_id={world} AND u.is_verified "
+                    f"AND b.name='warehouse' AND b.level={level};", DATABASE) != "1"
+                or self.admin.sql(
+                    f"SELECT count(*) FROM building_queue WHERE id={queue_id};", DATABASE) != "0"):
+            raise StateError("confirmed HTTP or worker write was lost")
 
     def _restrict_after_failure(self):
         errors = []
@@ -452,11 +472,12 @@ class MultiwriterCommitPort(Preparation):
                 f"WHERE datname='{DATABASE}' AND pid<>pg_backend_pid();"
             ),
         ]
-        for cid in self.ids:
-            actions.extend((
-                lambda item=cid: run(["update", "--restart=no", item]),
-                lambda item=cid: run(["stop", "--time", "10", item]),
-            ))
+        # Restrict only the original writer IDs; infrastructure must stay
+        # available for fresh barrier checks and evidence of retained writes.
+        for cid in self.records["replicas"]:
+            actions.append(lambda item=cid: run(["update", "--restart=no", item]))
+        for cid in self.records["replicas"]:
+            actions.append(lambda item=cid: run(["stop", "--time", "10", item]))
         actions.insert(4, self._remove_stopped_replacements)
         for action in actions:
             try:
@@ -474,6 +495,8 @@ class MultiwriterCommitPort(Preparation):
             f"SELECT name FROM worlds WHERE id={self.historical_world};", DATABASE
         ) != "Postcommit G5 confirmed":
             raise StateError("confirmed postcommit write was lost")
+        self._assert_confirmed_player_write()
+        self.sql.assert_closed()
 
     def reopen_writers(self, identity):
         try:
@@ -571,7 +594,6 @@ class MultiwriterCommitPort(Preparation):
                 ])[0] == 0, "one of the original backends is unhealthy")
 
             self._restore_exact_policies(identity)
-            self._restore_exact_policies(identity)
             self._open_edge_last(identity)
             self._prove_authenticated_http_and_worker()
             if self.scenario == "lost-response-after-write":
@@ -583,6 +605,7 @@ class MultiwriterCommitPort(Preparation):
             )
             if final != self.records:
                 raise StateError("postcommit 2+2 identity changed")
+            self._assert_confirmed_player_write()
         except BaseException:
             self._restrict_after_failure()
             raise
