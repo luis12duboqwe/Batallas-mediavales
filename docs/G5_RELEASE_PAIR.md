@@ -53,6 +53,11 @@ COMMITTED, y comprobar que las escrituras comprometidas permanecen en la base.
 No restaura el snapshot. Una excepción no clasificada conserva el fixture para
 conciliación.
 
+Las dos pruebas integrales en `tests/test_g5_release_pair.py` solo se habilitan
+en GitHub-hosted CI cuando se define explícitamente
+`G5_RELEASE_PAIR_WORKSPACE` a ese directorio privado. No se conectan por
+defecto ni modifican workflows.
+
 Pruebas unitarias focalizadas:
 
 ```sh

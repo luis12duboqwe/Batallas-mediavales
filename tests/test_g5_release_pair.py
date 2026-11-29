@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tarfile
@@ -17,6 +18,7 @@ from ops.ci_g5_release_pair import (
     PREVIOUS_SHA,
     release_pair,
     require_committed,
+    run_case,
 )
 from ops.g5_cutover_state import Phase, StateError
 
@@ -169,3 +171,21 @@ def test_git_archive_extraction_rejects_parent_traversal(tmp_path):
     with pytest.raises(StateError, match="unsafe"):
         _extract_archive(archive.getvalue(), target)
     assert not (tmp_path / "outside").exists()
+
+
+_HOSTED_FIXTURE = (
+    os.environ.get("CI") == "true"
+    and os.environ.get("GITHUB_ACTIONS") == "true"
+    and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    and bool(os.environ.get("G5_RELEASE_PAIR_WORKSPACE"))
+)
+
+
+@pytest.mark.skipif(not _HOSTED_FIXTURE, reason="requires an explicitly provisioned hosted Docker fixture")
+def test_hosted_release_pair_success():
+    run_case("success", os.environ["G5_RELEASE_PAIR_WORKSPACE"])
+
+
+@pytest.mark.skipif(not _HOSTED_FIXTURE, reason="requires an explicitly provisioned hosted Docker fixture")
+def test_hosted_release_pair_postcommit_failure_recloses_writers():
+    run_case("replace", os.environ["G5_RELEASE_PAIR_WORKSPACE"])
