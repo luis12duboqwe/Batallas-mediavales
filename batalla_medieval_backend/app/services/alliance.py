@@ -167,7 +167,8 @@ def invite_member(
     (
         db.query(models.User)
         .filter(models.User.id == target_user_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
+        .execution_options(compiled_cache=None)
         .populate_existing()
         .one_or_none()
     )
@@ -264,7 +265,8 @@ def accept_invitation(
         locked_user = (
             db.query(models.User)
             .filter(models.User.id == user.id)
-            .with_for_update()
+            .with_for_update(key_share=True)
+            .execution_options(compiled_cache=None)
             .populate_existing()
             .one()
         )

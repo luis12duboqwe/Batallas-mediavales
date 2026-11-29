@@ -285,7 +285,9 @@ def test_alliance_creation_locks_world_before_founder_user(db_session, user):
 
     def observe_locks(connection, cursor, statement, parameters, context, executemany):
         lowered = statement.lower()
-        if "for update" in lowered and ("worlds" in lowered or "users" in lowered):
+        if any(lock in lowered for lock in ("for update", "for no key update")) and (
+            "worlds" in lowered or "users" in lowered
+        ):
             statements.append(lowered)
 
     event.listen(engine, "before_cursor_execute", observe_locks)
@@ -308,6 +310,7 @@ def test_alliance_creation_locks_world_before_founder_user(db_session, user):
         index for index, statement in enumerate(statements) if "users" in statement
     )
     assert world_lock_index < founder_lock_index
+    assert "for no key update" in statements[founder_lock_index]
 
 
 def test_mass_message_normalizes_respects_inbox_limits_and_ignores_private_blocks(
@@ -1170,6 +1173,8 @@ def test_concurrent_full_inbox_sends_keep_limit_and_both_deliveries(
     reason="Concurrent invitation serialization requires PostgreSQL",
 )
 def test_concurrent_duplicate_invitations_return_one_domain_conflict(db_session, user):
+    from sqlalchemy import event
+
     world = db_session.query(models.World).first()
     target = models.User(
         username="g7_duplicate_invitation_target",
@@ -1188,6 +1193,12 @@ def test_concurrent_duplicate_invitations_return_one_domain_conflict(db_session,
     successes = []
     errors = []
     result_lock = threading.Lock()
+    participant_locks = []
+
+    def observe_invitation_lock(connection, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if "users" in sql and ("for update" in sql or "for no key update" in sql):
+            participant_locks.append(sql)
 
     def invite():
         session = SessionLocal()
@@ -1205,22 +1216,74 @@ def test_concurrent_duplicate_invitations_return_one_domain_conflict(db_session,
             session.close()
 
     threads = [threading.Thread(target=invite) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10)
-        assert not thread.is_alive(), "Concurrent invitation did not finish"
+    event.listen(engine, "before_cursor_execute", observe_invitation_lock)
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive(), "Concurrent invitation did not finish"
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_invitation_lock)
 
     assert len(successes) == 1
     assert len(errors) == 1
     assert isinstance(errors[0], HTTPException)
     assert errors[0].status_code == 400
+    assert len(participant_locks) == 2
+    assert all("for no key update" in statement for statement in participant_locks)
     assert (
         db_session.query(models.AllianceInvitation)
         .filter_by(alliance_id=alliance.id, invited_user_id=target.id)
         .count()
         == 1
     )
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql",
+    reason="Invitation acceptance lock mode requires PostgreSQL",
+)
+def test_invitation_acceptance_uses_fk_compatible_user_lock(db_session, user):
+    from sqlalchemy import event
+
+    world = db_session.query(models.World).first()
+    target = models.User(
+        username="g7_acceptance_lock_target",
+        email="g7-acceptance-lock-target@example.com",
+        hashed_password="placeholder",
+        is_verified=True,
+    )
+    db_session.add(target)
+    db_session.flush()
+    _joined(db_session, user, world)
+    _joined(db_session, target, world)
+    alliance = _alliance(db_session, world, user)
+    invitation = models.AllianceInvitation(
+        alliance_id=alliance.id,
+        invited_user_id=target.id,
+        invited_by_id=user.id,
+        status="pending",
+    )
+    db_session.add(invitation)
+    db_session.commit()
+
+    user_locks = []
+
+    def observe_acceptance_lock(connection, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if "users" in sql and ("for update" in sql or "for no key update" in sql):
+            user_locks.append(sql)
+
+    event.listen(engine, "before_cursor_execute", observe_acceptance_lock)
+    try:
+        membership = alliance_service.accept_invitation(db_session, invitation.id, target)
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_acceptance_lock)
+
+    assert membership.user_id == target.id
+    assert len(user_locks) == 1
+    assert "for no key update" in user_locks[0]
 
 
 @pytest.mark.skipif(
@@ -1895,6 +1958,163 @@ def _wait_for_backend_block(blocker_pid, waiting_pid, completed):
             assert not completed.is_set(), "Social writer completed instead of waiting"
             time.sleep(0.02)
     raise AssertionError("PostgreSQL did not show the social writer blocked by admin freeze")
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="Requires PostgreSQL row locks")
+@pytest.mark.parametrize("ordering", ["admin_first", "target_first"])
+def test_alliance_invitation_lock_does_not_deadlock_admin_audit_fk(
+    db_session,
+    ordering,
+):
+    from sqlalchemy import event
+
+    from app.services import admin as admin_service
+
+    world = db_session.query(models.World).first()
+    inviter, invitee = _admin_social_pair(db_session, world, ordering, "invite-freeze")
+    alliance = _alliance(db_session, world, inviter)
+
+    freeze_locked = threading.Event()
+    release_freeze = threading.Event()
+    invitee_locked = threading.Event()
+    invite_done = threading.Event()
+    backend_pids = {}
+    invitation_locks = []
+    results = []
+    errors = []
+    result_lock = threading.Lock()
+
+    def set_lock_timeouts(connection, cursor, statement, parameters, context, executemany):
+        thread_name = threading.current_thread().name
+        if thread_name not in {"g7-invitation-freeze", "g7-invitation-writer"}:
+            return
+        cursor.execute("SET LOCAL lock_timeout = '8s'")
+        cursor.execute("SET LOCAL statement_timeout = '10s'")
+
+    def pause_freeze_after_target_lock(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        sql = statement.lower()
+        if (
+            threading.current_thread().name == "g7-invitation-freeze"
+            and "from users" in sql
+            and "for update" in sql
+        ):
+            backend_pids["freeze"] = connection.connection.driver_connection.info.backend_pid
+            freeze_locked.set()
+            if not release_freeze.wait(timeout=10):
+                raise TimeoutError("test did not release the admin freeze lock")
+
+    def observe_invitation_target_lock(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        sql = statement.lower()
+        if (
+            threading.current_thread().name == "g7-invitation-writer"
+            and "from users" in sql
+            and ("for update" in sql or "for no key update" in sql)
+        ):
+            invitation_locks.append(sql)
+            backend_pids["invite"] = connection.connection.driver_connection.info.backend_pid
+            invitee_locked.set()
+
+    def freeze_inviter():
+        session = SessionLocal()
+        try:
+            actor = session.query(models.User).filter_by(id=invitee.id).one()
+            admin_service.set_user_freeze(
+                session,
+                inviter.id,
+                is_frozen=True,
+                reason="G7 invitation/audit FK interleaving",
+                admin_user=actor,
+            )
+            with result_lock:
+                results.append("frozen")
+        except Exception as exc:
+            session.rollback()
+            with result_lock:
+                errors.append(exc)
+        finally:
+            session.close()
+
+    def invite():
+        session = SessionLocal()
+        try:
+            actor = session.query(models.User).filter_by(id=inviter.id).one()
+            invitation = alliance_service.invite_member(
+                session,
+                alliance.id,
+                actor,
+                invitee.id,
+            )
+            with result_lock:
+                results.append(("invited", invitation.id))
+        except Exception as exc:
+            session.rollback()
+            with result_lock:
+                errors.append(exc)
+        finally:
+            session.close()
+            invite_done.set()
+
+    event.listen(engine, "before_cursor_execute", set_lock_timeouts)
+    event.listen(engine, "after_cursor_execute", pause_freeze_after_target_lock)
+    event.listen(engine, "after_cursor_execute", observe_invitation_target_lock)
+    freeze_thread = threading.Thread(target=freeze_inviter, name="g7-invitation-freeze")
+    invite_thread = threading.Thread(target=invite, name="g7-invitation-writer")
+    try:
+        freeze_thread.start()
+        assert freeze_locked.wait(timeout=5), "Admin freeze did not lock inviter"
+        invite_thread.start()
+        assert invitee_locked.wait(timeout=5), "Invitation did not lock its target"
+        _wait_for_backend_block(
+            backend_pids["freeze"],
+            backend_pids["invite"],
+            invite_done,
+        )
+    finally:
+        release_freeze.set()
+        if freeze_thread.ident is not None:
+            freeze_thread.join(timeout=12)
+        if invite_thread.ident is not None:
+            invite_thread.join(timeout=12)
+        event.remove(engine, "before_cursor_execute", set_lock_timeouts)
+        event.remove(engine, "after_cursor_execute", pause_freeze_after_target_lock)
+        event.remove(engine, "after_cursor_execute", observe_invitation_target_lock)
+
+    assert not freeze_thread.is_alive(), "Admin freeze/audit deadlocked"
+    assert not invite_thread.is_alive(), "Invitation write deadlocked"
+    assert errors == [], [repr(error) for error in errors]
+    assert results.count("frozen") == 1
+    assert len([result for result in results if isinstance(result, tuple)]) == 1
+    assert len(invitation_locks) == 1
+    assert "for no key update" in invitation_locks[0]
+
+    db_session.expire_all()
+    assert db_session.query(models.User).filter_by(id=inviter.id).one().is_frozen is True
+    assert (
+        db_session.query(models.AllianceInvitation)
+        .filter_by(alliance_id=alliance.id, invited_user_id=invitee.id, status="pending")
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(models.Log)
+        .filter_by(action="set_user_freeze", target_id=inviter.id)
+        .count()
+        == 1
+    )
 
 
 @pytest.mark.skipif(engine.dialect.name != "postgresql", reason="Requires PostgreSQL row locks")

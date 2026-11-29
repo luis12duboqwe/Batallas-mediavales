@@ -87,7 +87,8 @@ def create_alliance_serialized(
         locked_founder = (
             db.query(models.User)
             .filter(models.User.id == founder.id)
-            .with_for_update()
+            .with_for_update(key_share=True)
+            .execution_options(compiled_cache=None)
             .one()
         )
         return alliance_service.create_alliance(db, payload, locked_founder)
