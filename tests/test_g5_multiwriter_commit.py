@@ -203,6 +203,8 @@ def test_restrict_only_writers_disables_all_policies_before_stopping(monkeypatch
     port.records = {"replicas": writers}
     port.ids = set(writers) | {x*64 for x in "ef0"}
     port.edge, port.sql, port.docker, port.admin = Mock(), Mock(), Mock(), Mock()
+    for barrier in (port.edge, port.sql, port.docker):
+        barrier.assert_closed = Mock()
     port._database_fenced = Mock()
     port._assert_original_replica_configs = Mock()
     port._remove_stopped_replacements = Mock()
@@ -267,3 +269,38 @@ def test_confirmed_http_and_worker_evidence_is_required_after_failure(rows, queu
     else:
         with pytest.raises(StateError, match="confirmed HTTP or worker write"):
             port._assert_confirmed_player_write()
+
+
+@pytest.mark.parametrize("running,writer,configured,runtime,ok", [
+    (True,True,"10.1.2.11","10.1.2.11",True),
+    (False,True,"10.1.2.11","",True),
+    (False,True,"10.1.2.11","10.1.2.11",True),
+    (False,False,"10.1.2.11","",False),
+    (False,True,"10.1.2.99","",False),
+    (True,True,"10.1.2.11","",False),
+    (True,True,"10.1.2.11","10.1.2.99",False),
+    (False,True,"10.1.2.11","10.1.2.99",False),
+    (False,True,None,"",False),
+])
+def test_replica_runtime_address_and_pinned_static_identity(running, writer, configured, runtime, ok):
+    row = {"Id":"id", "State":{"Running":running}}
+    net = {"NetworkID":"net","IPAMConfig":{"IPv4Address":configured},"IPAddress":runtime}
+    args = (row,"id",net,"net","10.1.2.11",writer)
+    if ok:
+        commit.assert_replica_address(*args)
+    else:
+        with pytest.raises(StateError, match="fixture replica address"):
+            commit.assert_replica_address(*args)
+
+
+def test_constructor_retains_nginx_for_authenticated_http(monkeypatch, tmp_path):
+    monkeypatch.setattr(commit.Preparation, "__init__", lambda *args: None)
+    req = SimpleNamespace(host_root=str(tmp_path))
+    port = commit.MultiwriterCommitPort(req, "db", "nginx", set(), None, "", {}, None,
+                                        "net", "image", IMAGE, {"nginx":"10.1.2.16"},
+                                        "success", 1, "frontend", [])
+    seen = []
+    monkeypatch.setattr(commit, "run", lambda args: seen.append(args) or '{"id":1}')
+    assert port._player_call("register", {}) == {"id":1}
+    assert seen[0][1] == "frontend"
+    assert "http://10.1.2.16" in seen[0]

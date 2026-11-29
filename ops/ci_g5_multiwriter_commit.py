@@ -50,6 +50,19 @@ DATABASE_IDENTITY_QUERY = (
 )
 
 
+def assert_replica_address(row, cid, network, network_id, address, writer):
+    """Static address remains pinned when Docker detaches a stopped endpoint."""
+    state = row.get("State", {})
+    running = state.get("Running")
+    if (row.get("Id") != cid or not isinstance(network, dict)
+            or network.get("NetworkID") != network_id or type(running) is not bool
+            or not isinstance(network.get("IPAMConfig"), dict)
+            or network["IPAMConfig"].get("IPv4Address") != address
+            or (running and network.get("IPAddress") != address)
+            or (not running and (not writer or network.get("IPAddress") not in ("", address)))):
+        raise StateError("fixture replica address or identity changed")
+
+
 class InjectedFailure(StateError):
     pass
 
@@ -67,6 +80,7 @@ class MultiwriterCommitPort(Preparation):
         self.image = image
         self.image_id = image_id
         self.addresses = addresses
+        self.nginx = nginx
         self.scenario = scenario
         self.historical_world = historical_world
         self.frontend = frontend
@@ -97,10 +111,8 @@ class MultiwriterCommitPort(Preparation):
             network = row.get("NetworkSettings", {}).get("Networks", {}).get(
                 self.request.compose_project
             )
-            if (row.get("Id") != cid or not isinstance(network, dict)
-                    or network.get("NetworkID") != self.network
-                    or network.get("IPAddress") != self.addresses[cid]):
-                raise StateError("fixture replica address or identity changed")
+            assert_replica_address(row, cid, network, self.network,
+                                   self.addresses[cid], cid in self.records["replicas"])
         return rows
 
     def _identity(self, identity):
