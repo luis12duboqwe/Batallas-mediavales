@@ -34,7 +34,7 @@ def _inventory(catalog=None):
 
 def _evidence():
     return {
-        "predicate": '{"version":150015,"predicate":{"kind":"and"}}',
+        "typed": '{"version":150015,"predicate":{"kind":"and"}}',
         "metadata": {"index": recovery.INDEX, "unique": True, "keys": ["requester_id", "subject"]},
         "extensions": [["plpgsql", "1.0"]],
         "dependencies": [{"dependent": recovery.INDEX, "referenced": "support_cases"}],
@@ -51,8 +51,8 @@ def test_approved_ddl_matches_original_0019_migration():
     assert recovery.PREDICATE in ddl
     assert ddl == (
         "CREATE UNIQUE INDEX uq_support_privacy_active_user_subject "
-        "ON public.support_cases (requester_id, subject) WHERE "
-        + recovery.PREDICATE + ";"
+        "ON support_cases (requester_id, subject) WHERE "
+        + recovery.PREDICATE
     )
     assert "CREATE INDEX" not in ddl
     assert "OR 1=1" not in ddl
@@ -76,11 +76,11 @@ def test_unapproved_migration_predicate_or_index_is_rejected(tmp_path, mutation)
         recovery.approved_index_ddl(path)
 
 
-@pytest.mark.parametrize("field", ["metadata", "extensions", "dependencies", "predicate"])
+@pytest.mark.parametrize("field", ["metadata", "extensions", "dependencies", "typed"])
 def test_missing_or_changed_index_evidence_is_rejected(field):
     source = _evidence()
     restored = deepcopy(source)
-    if field == "predicate":
+    if field == "typed":
         restored[field] = '{"version":150015,"predicate":{"kind":"false"}}'
     else:
         restored[field] = None
@@ -104,6 +104,45 @@ def test_typed_predicate_must_be_accepted():
         recovery.verify_index_evidence(
             _evidence(), _evidence(), checker=lambda *_args, **_kwargs: False
         )
+
+
+def test_repeated_source_predicate_uses_migration_shape_and_fixed_literals(monkeypatch):
+    evidence = {
+        "builtin_ok": True,
+        "version": 150015,
+        "encoding": "UTF8",
+        "builtin_owner": ["postgres", True],
+        "database_collation": [6, "c", "C", "C", None, None, None],
+        "index": {
+            "table_schema": "public",
+            "table_name": "support_cases",
+            "predicate": "same-source",
+            "attributes": [],
+        },
+    }
+    expected = tuple(
+        (name, -1, tuple(recovery._datum(word) for word in words))
+        for name, words in zip(("status", "subject"), recovery.LITERAL_GROUPS)
+    )
+    shapes = []
+
+    def canonical(_predicate, _attributes, source_shape):
+        shapes.append(source_shape)
+        return expected
+
+    monkeypatch.setattr(recovery, "_canonical", canonical)
+    assert recovery.typed_compare(evidence, evidence, "migration") is True
+    assert shapes == [True, True]
+
+    changed = deepcopy(evidence)
+    changed["index"]["predicate"] = "changed-literals"
+    monkeypatch.setattr(
+        recovery, "_canonical",
+        lambda predicate, _attributes, source_shape: (
+            expected if source_shape and predicate == "same-source" else ()
+        ),
+    )
+    assert recovery.typed_compare(evidence, changed, "migration") is False
 
 
 def test_pre_rebuild_allows_only_the_known_index_predicate_difference():
@@ -192,11 +231,17 @@ def test_pinned_archive_digest_mismatch_and_tampering_are_refused(tmp_path, atta
 
 def test_reconstruction_sql_is_one_exact_original_index_definition():
     ddl = recovery.approved_index_ddl()
-    assert ddl.count(";") == 1
+    assert ";" not in ddl
     assert ddl.startswith(f"CREATE UNIQUE INDEX {recovery.INDEX} ")
     assert "DROP SCHEMA" not in ddl
     assert "CREATE DATABASE" not in ddl
     assert "::text" not in ddl
+    rebuild = recovery._migration_rebuild_sql()
+    assert rebuild.startswith("SET LOCAL search_path = public, pg_catalog;")
+    assert f"DROP INDEX public.{recovery.quote(recovery.INDEX)};" in rebuild
+    assert rebuild.endswith(ddl + ";")
+    transaction = recovery._migration_transaction()
+    assert transaction.count("BEGIN;") == transaction.count("COMMIT;") == 1
 
 
 def test_runner_refuses_non_hosted_environment(monkeypatch):
@@ -206,6 +251,36 @@ def test_runner_refuses_non_hosted_environment(monkeypatch):
     monkeypatch.setattr(recovery, "run_case",
                         lambda *_args, **_kwargs: pytest.fail("fixture must not start"))
     assert recovery.main(["/tmp/unstarted-g5-fixture"]) == 2
+
+
+def test_live_adversaries_separate_recovery_from_expected_fail_closed_cases():
+    assert recovery.RESTORED_SCENARIOS == {
+        "success", "wrong-predicate", "wrong-ddl",
+    }
+    assert recovery.RESTORED_SCENARIOS < recovery.LIVE_SCENARIOS
+
+
+@pytest.mark.parametrize("scenario", sorted(recovery.LIVE_SCENARIOS))
+def test_hosted_pg15_recovery_scenarios(capsys, scenario):
+    if (os.environ.get("G5_EXACT_SOURCE_RECOVERY_LIVE") != "1"
+            or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("CI") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        pytest.skip("requires explicit opt-in on a GitHub-hosted Docker runner")
+    workspace = Path(os.environ.get("G5_EXACT_SOURCE_RECOVERY_WORKSPACE", ""))
+    assert (workspace.is_absolute() and workspace.resolve() == workspace
+            and workspace.is_dir() and workspace.stat().st_uid == os.geteuid()
+            and workspace.stat().st_mode & 0o777 == 0o700)
+    assert recovery.main([str(workspace), "--scenario", scenario]) == 0
+    output = capsys.readouterr().out
+    assert '"writers_closed": true' in output
+    assert '"production_authorized": false' in output
+    expected = (
+        "exact_source_restore_verified"
+        if scenario in recovery.RESTORED_SCENARIOS
+        else scenario
+    )
+    assert f'"outcome": "{expected}"' in output
 
 
 class _LifecyclePort:

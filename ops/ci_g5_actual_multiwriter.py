@@ -407,10 +407,16 @@ def cleanup(project, network, ids):
     run(["network", "rm", network])
 
 
-def run_case(workspace, *, in_flight=False, source_restore=False, recovery_rehearsal=None):
+def run_case(workspace, *, in_flight=False, source_restore=False,
+             exact_source_recovery=False, exact_recovery_scenario="success"):
     require_hosted()
-    if recovery_rehearsal is not None and not source_restore:
-        raise StateError("custom recovery requires the source-restore fixture")
+    if exact_source_recovery and not source_restore:
+        raise StateError("exact recovery requires the source-restore fixture")
+    if exact_source_recovery and exact_recovery_scenario not in {
+        "success", "restore-transaction-failure", "postcommit-mismatch",
+        "fd-mismatch", "wrong-predicate", "wrong-ddl",
+    }:
+        raise StateError("unsupported exact recovery scenario")
     sha = checkout_sha()
     base = Path(workspace)
     if (not base.is_absolute() or base.resolve() != base or base == ROOT or ROOT in base.parents):
@@ -585,12 +591,18 @@ def run_case(workspace, *, in_flight=False, source_restore=False, recovery_rehea
             flight.start()
             port.in_flight = flight
         if source_restore:
-            if recovery_rehearsal is None:
+            if exact_source_recovery:
+                from ops.ci_g5_exact_source_recovery import rehearse_exact_source_recovery
+                preserve_fixture = True
+                rehearse_exact_source_recovery(
+                    port, mid, flight, scenario=exact_recovery_scenario
+                )
+                preserve_fixture = exact_recovery_scenario in {
+                    "restore-transaction-failure", "postcommit-mismatch", "fd-mismatch",
+                }
+            else:
                 from ops.ci_g5_multiwriter_source_restore import rehearse_source_restore
-                recovery_rehearsal = rehearse_source_restore
-            preserve_fixture = True
-            recovery_rehearsal(port, mid, flight)
-            preserve_fixture = False
+                rehearse_source_restore(port, mid, flight)
             if checkout_sha() != sha:
                 raise StateError("checkout changed during source restore")
             return

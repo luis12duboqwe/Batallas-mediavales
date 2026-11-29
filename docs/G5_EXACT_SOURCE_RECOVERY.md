@@ -43,6 +43,26 @@ python3 -m ops.ci_g5_exact_source_recovery "$workspace"
 rmdir "$workspace"
 ```
 
+For the hosted PG15 adversarial matrix, set the explicit opt-in and use a
+mode-0700 workspace that is retained for inspection:
+
+```bash
+workspace="$(mktemp -d "$RUNNER_TEMP/g5-exact-source.XXXXXX")"
+chmod 700 "$workspace"
+export G5_EXACT_SOURCE_RECOVERY_LIVE=1
+export G5_EXACT_SOURCE_RECOVERY_WORKSPACE="$workspace"
+python3 -m pytest --noconftest -q -o addopts= \
+  tests/test_g5_exact_source_recovery.py -k hosted_pg15
+```
+
+The matrix covers successful recovery, restore-transaction rollback with the
+candidate retained, post-commit mismatch, verified-descriptor mismatch, and
+wrong predicate/DDL rejection on the independent witness. Expected fail-closed
+cases intentionally retain their Docker fixture and workspace evidence; do
+not remove that workspace until reviewed. The runner's `--scenario` option
+selects one of `success`, `restore-transaction-failure`,
+`postcommit-mismatch`, `fd-mismatch`, `wrong-predicate`, or `wrong-ddl`.
+
 The runner refuses non-hosted environments and creates no public port or
 external resource. A failed transactional restore leaves the candidate state
 and fixture evidence for diagnosis; it does not clean up an uncertain source.

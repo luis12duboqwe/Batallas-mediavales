@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tempfile
 from types import SimpleNamespace
 
 from ops.ci_g5_actual_multiwriter import run_case
@@ -20,7 +22,7 @@ from ops.ci_g5_multiwriter_source_restore import SourceRestorePort, quote
 from ops.ci_g5_catalog_equivalence import index_metadata, extension_inventory
 from ops.ci_g5_logical_clone import identity as witness_identity
 from ops.g5_adoption_observer import _schema_fingerprint
-from ops.g5_catalog_equivalence import _query, compare_predicates
+from ops.g5_catalog_equivalence import _canonical, _query, _valid_evidence
 from ops.g5_cutover_lifecycle import G5Lifecycle, RecoveryRequired
 from ops.g5_cutover_state import CutoverStore, Phase, StateError
 
@@ -36,11 +38,39 @@ PREDICATE = (
     "'[PRIVACY] Consulta sobre retención de datos', "
     "'[PRIVACY] Consulta sobre privacidad')"
 )
+MIGRATION_EMITTED = (
+    "CREATE UNIQUE INDEX uq_support_privacy_active_user_subject ON support_cases "
+    "(requester_id, subject) WHERE " + PREDICATE
+).encode("utf-8")
+LITERAL_GROUPS = (
+    ("open", "in_progress"),
+    (
+        "[PRIVACY] Solicitud de eliminación de cuenta",
+        "[PRIVACY] Solicitud de corrección de datos",
+        "[PRIVACY] Consulta sobre retención de datos",
+        "[PRIVACY] Consulta sobre privacidad",
+    ),
+)
+LIVE_SCENARIOS = {
+    "success", "restore-transaction-failure", "postcommit-mismatch",
+    "fd-mismatch", "wrong-predicate", "wrong-ddl",
+}
+RESTORED_SCENARIOS = {"success", "wrong-predicate", "wrong-ddl"}
 
 
 def _require(condition, message):
     if not condition:
         raise StateError(message)
+
+
+@contextmanager
+def _expect_state_error(message):
+    try:
+        yield
+    except StateError as error:
+        _require(message in str(error), "unexpected adversarial rejection")
+    else:
+        raise StateError("adversarial evidence was accepted")
 
 
 def approved_index_ddl(path=MIGRATION):
@@ -100,10 +130,71 @@ def approved_index_ddl(path=MIGRATION):
              and where_call.func.attr == "text"
              and where_value == PREDICATE,
              "approved 0019 index DDL shape changed")
+    expected = f"CREATE UNIQUE INDEX {INDEX} ON support_cases "
+    expected += f"(requester_id, subject) WHERE {PREDICATE}"
+    _require(MIGRATION_EMITTED == expected.encode("utf-8"),
+             "approved migration-emitted SQL changed")
+    return MIGRATION_EMITTED.decode("utf-8")
+
+
+def _datum(word):
+    raw = word.encode("utf-8")
+    value = ((len(raw) + 4) << 2).to_bytes(4, "little") + raw
+    return tuple(n if n < 128 else n - 256 for n in value)
+
+
+def typed_evidence(scalar):
+    try:
+        evidence = json.loads(scalar(_query(SCHEMA, INDEX)))
+    except (TypeError, ValueError):
+        raise StateError("typed predicate evidence unavailable") from None
+    _require(_valid_evidence(evidence)
+             and (evidence["index"]["table_schema"],
+                  evidence["index"]["table_name"]) == (SCHEMA, "support_cases"),
+             "typed predicate evidence unsupported")
+    return evidence
+
+
+def typed_compare(source, target, target_form):
+    """Validate source/catalog forms against the fixed migration literals."""
+    if target_form not in {"migration", "casts"}:
+        return False
+    if not _valid_evidence(source) or not _valid_evidence(target):
+        return False
+    if any(source[key] != target[key]
+           for key in ("version", "builtin_owner", "encoding", "database_collation")):
+        return False
+    source_index, target_index = source["index"], target["index"]
+    if ((source_index["table_schema"], source_index["table_name"])
+            != (target_index["table_schema"], target_index["table_name"])
+            or (source_index["table_schema"], source_index["table_name"])
+            != (SCHEMA, "support_cases")):
+        return False
+    try:
+        left = _canonical(source_index["predicate"], source_index["attributes"], True)
+        right = _canonical(target_index["predicate"], target_index["attributes"],
+                           target_form == "migration")
+        expected = tuple(
+            (name, typmod, tuple(_datum(word) for word in words))
+            for (name, typmod, _values), words in zip(left, LITERAL_GROUPS)
+        )
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError, UnicodeError):
+        return False
+    return left == expected and right == expected
+
+
+def _migration_rebuild_sql():
+    sql = approved_index_ddl()
+    _require(sql.encode("utf-8") == MIGRATION_EMITTED,
+             "migration-emitted index SQL is not exact")
     return (
-        f"CREATE UNIQUE INDEX {INDEX} ON public.support_cases "
-        f"(requester_id, subject) WHERE {PREDICATE};"
+        "SET LOCAL search_path = public, pg_catalog; "
+        f"DROP INDEX public.{quote(INDEX)}; {sql};"
     )
+
+
+def _migration_transaction():
+    return "BEGIN; " + _migration_rebuild_sql() + " COMMIT;"
 
 
 def dependency_evidence(scalar):
@@ -119,8 +210,10 @@ SELECT coalesce(jsonb_agg(jsonb_build_object(
 FROM pg_depend d
 CROSS JOIN LATERAL pg_identify_object(d.classid,d.objid,d.objsubid) obj
 CROSS JOIN LATERAL pg_identify_object(d.refclassid,d.refobjid,d.refobjsubid) ref
-WHERE d.classid='pg_class'::regclass
-  AND d.objid='public.{INDEX}'::regclass;
+WHERE (d.classid='pg_class'::regclass
+       AND d.objid='public.{INDEX}'::regclass)
+   OR (d.refclassid='pg_class'::regclass
+       AND d.refobjid='public.{INDEX}'::regclass);
 """)
     try:
         dependencies = json.loads(result)
@@ -134,24 +227,24 @@ WHERE d.classid='pg_class'::regclass
 def collect_index_evidence(scalar):
     fixture = SimpleNamespace(admin=SimpleNamespace(scalar=scalar))
     try:
-        predicate = scalar(_query(SCHEMA, INDEX))
+        typed = typed_evidence(scalar)
         metadata = index_metadata(fixture)
         extensions = extension_inventory(fixture)
         dependencies = dependency_evidence(scalar)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, RehearsalError):
         raise StateError("complete index evidence unavailable") from None
     return {
-        "predicate": predicate,
+        "typed": typed,
         "metadata": metadata,
         "extensions": extensions,
         "dependencies": dependencies,
     }
 
 
-def verify_index_evidence(source, restored, *, checker=compare_predicates):
+def verify_index_evidence(source, restored, *, target_form="casts", checker=typed_compare):
     _require(isinstance(source, dict) and isinstance(restored, dict)
              and set(source) == set(restored) == {
-                 "predicate", "metadata", "extensions", "dependencies"
+                 "typed", "metadata", "extensions", "dependencies"
              }, "incomplete index evidence")
     _require(source["metadata"] and source["metadata"] == restored["metadata"],
              "target index metadata changed or unavailable")
@@ -159,14 +252,12 @@ def verify_index_evidence(source, restored, *, checker=compare_predicates):
              "extension inventory changed")
     _require(source["dependencies"] and source["dependencies"] == restored["dependencies"],
              "target index dependency changed or unavailable")
-    _require(isinstance(source["predicate"], str) and isinstance(restored["predicate"], str)
-             and checker(lambda _: source["predicate"], lambda _: restored["predicate"],
-                         schema=SCHEMA, index_name=INDEX) is True,
+    _require(checker(source["typed"], restored["typed"], target_form) is True,
              "target index predicate unsupported or changed")
 
 
 def assert_pre_rebuild_catalog(source, restored, source_evidence, restored_evidence,
-                               *, checker=compare_predicates):
+                               *, checker=typed_compare):
     for field in ("rows", "sequences", "database", "namespace"):
         _require(source.get(field) == restored.get(field),
                  "source data or metadata changed before index reconstruction")
@@ -178,7 +269,8 @@ def assert_pre_rebuild_catalog(source, restored, source_evidence, restored_evide
              "unapproved catalog DDL changed before index reconstruction")
     _require(source_index == restored_index,
              "unapproved index DDL changed before index reconstruction")
-    verify_index_evidence(source_evidence, restored_evidence, checker=checker)
+    verify_index_evidence(source_evidence, restored_evidence,
+                          target_form="casts", checker=checker)
 
 
 def _split_catalog(catalog):
@@ -190,12 +282,16 @@ def _split_catalog(catalog):
 
 
 def assert_exact_post_restore(source, restored, source_evidence, restored_evidence,
-                              *, checker=compare_predicates):
+                              *, checker=typed_compare, source_shape=False):
     _require(set(source) == set(restored) == {
         "catalog", "hash", "rows", "sequences", "database", "namespace"
     }, "incomplete post-restore inventory")
     _require(source == restored, "post-commit exact source fingerprint mismatch")
-    verify_index_evidence(source_evidence, restored_evidence, checker=checker)
+    _require(source_evidence["typed"] == restored_evidence["typed"],
+             "post-restore typed index evidence is not byte-exact")
+    verify_index_evidence(source_evidence, restored_evidence,
+                          target_form="migration" if source_shape else "casts",
+                          checker=checker)
 
 
 def assert_archive_catalog(source_catalog, archive_catalog):
@@ -204,15 +300,18 @@ def assert_archive_catalog(source_catalog, archive_catalog):
     _split_catalog(archive_catalog)
 
 
-def assert_role_identity(expected, observed):
+def assert_role_identity(expected, observed, *, same_source=True):
     try:
         expected_value = json.loads(expected)
         observed_value = json.loads(observed)
     except (TypeError, ValueError):
         raise StateError("application role identity unavailable") from None
     _require(isinstance(expected_value, dict) and expected_value
-             and observed_value == expected_value,
-             "application role identity changed")
+             and isinstance(observed_value, dict), "application role identity unavailable")
+    if not same_source:
+        expected_value.pop("oid", None)
+        observed_value.pop("oid", None)
+    _require(observed_value == expected_value, "application role identity changed")
 
 
 def _read_pinned_archive(port):
@@ -242,8 +341,10 @@ def _read_pinned_archive(port):
 class ExactSourceRecoveryPort(SourceRestorePort):
     """Same-source restore with one migration-derived index reconstruction."""
 
-    def __init__(self, preparation, message_id, flight):
+    def __init__(self, preparation, message_id, flight, scenario="success"):
         super().__init__(preparation, message_id, flight)
+        _require(scenario in LIVE_SCENARIOS, "unsupported recovery adversary")
+        self.scenario = scenario
         self.source_evidence = None
         self.source_role = None
         self.witness_result = None
@@ -254,15 +355,17 @@ class ExactSourceRecoveryPort(SourceRestorePort):
     def check_source(self):
         super().check_source()
         if self.source_role is not None:
-            assert_role_identity(self.source_role, self.role_evidence())
+            _require(self.role_evidence() == self.source_role,
+                     "same-source application role identity changed")
 
     def predicate_evidence(self):
         evidence = super().predicate_evidence()
         dependencies = dependency_evidence(self.sql)
         role = self.role_evidence()
         _require(role, "application role identity unavailable")
+        typed = typed_evidence(self.sql)
         current = {
-            "predicate": evidence[0],
+            "typed": typed,
             "metadata": evidence[1],
             "extensions": evidence[2],
             "dependencies": dependencies,
@@ -271,17 +374,33 @@ class ExactSourceRecoveryPort(SourceRestorePort):
             self.source_evidence = current
             self.source_role = role
         else:
-            verify_index_evidence(self.source_evidence, current)
-            assert_role_identity(self.source_role, role)
+            verify_index_evidence(
+                self.source_evidence, current, target_form="migration"
+            )
+            _require(typed == self.source_evidence["typed"],
+                     "source raw typed index evidence changed")
+            _require(role == self.source_role,
+                     "same-source application role identity changed")
         return evidence
 
     def capture_snapshot(self):
         receipt = super().capture_snapshot()
         self.witness_result = self._verify_disposable_witness()
+        self.assert_source_unchanged()
+        return receipt
+
+    def assert_source_unchanged(self):
         self.check_source()
         _require(self.inventory() == self.baseline,
-                 "source changed during independent witness preflight")
-        return receipt
+                 "source catalog or data changed during witness verification")
+        self.predicate_evidence()
+        self.check_source()
+
+    @staticmethod
+    def _role_semantics(role):
+        _require(isinstance(role, dict) and role.get("name") == APP,
+                 "application role evidence unavailable")
+        return {key: value for key, value in role.items() if key != "oid"}
 
     def _verify_disposable_witness(self):
         witness = Fixture(None)
@@ -324,13 +443,17 @@ class ExactSourceRecoveryPort(SourceRestorePort):
                 "SELECT jsonb_build_object('owner',pg_get_userbyid(nspowner),'acl',nspacl) "
                 "FROM pg_namespace WHERE nspname='public';"
             )
-            assert_role_identity(self.source_role, self._role_evidence(witness.admin.scalar))
+            witness_role = self._role_evidence(witness.admin.scalar)
+            _require(self._role_semantics(witness_role)
+                     == self._role_semantics(self.source_role),
+                     "witness application role configuration differs")
             restored_evidence = collect_index_evidence(witness.admin.scalar)
             assert_pre_rebuild_catalog(self.baseline, restored,
                                        self.source_evidence, restored_evidence)
-            witness.admin.sql(
-                f"BEGIN; DROP INDEX public.{quote(INDEX)}; {approved_index_ddl()}; COMMIT;"
-            )
+            self.assert_source_unchanged()
+            if self.scenario in {"wrong-predicate", "wrong-ddl"}:
+                self._verify_wrong_index_rejected(witness)
+            witness.admin.sql(_migration_transaction())
             _require(witness_identity(witness) == witness_identity_before,
                      "disposable witness identity changed during reconstruction")
             witness.closed()
@@ -346,9 +469,10 @@ class ExactSourceRecoveryPort(SourceRestorePort):
             )
             exact_evidence = collect_index_evidence(witness.admin.scalar)
             assert_exact_post_restore(
-                self.baseline, exact, self.source_evidence, exact_evidence
+                self.baseline, exact, self.source_evidence, exact_evidence,
+                source_shape=True,
             )
-            self.check_source()
+            self.assert_source_unchanged()
             success = True
             return {
                 "catalog_sha256": exact["hash"],
@@ -366,6 +490,36 @@ class ExactSourceRecoveryPort(SourceRestorePort):
                 if witness_identity(witness) == witness_identity_before:
                     witness.cleanup()
 
+    def _verify_wrong_index_rejected(self, witness):
+        if self.scenario == "wrong-predicate":
+            changed_sql = (
+                "CREATE UNIQUE INDEX " + INDEX + " ON support_cases "
+                "(requester_id, subject) WHERE false"
+            )
+        else:
+            changed_sql = (
+                "CREATE UNIQUE INDEX " + INDEX + " ON support_cases "
+                f"(subject, requester_id) WHERE {PREDICATE}"
+            )
+        witness.admin.sql(
+            "BEGIN; SET LOCAL search_path = public, pg_catalog; "
+            f"DROP INDEX public.{quote(INDEX)}; {changed_sql}; COMMIT;"
+        )
+        changed = collect_index_evidence(witness.admin.scalar)
+        if self.scenario == "wrong-predicate":
+            _require(not typed_compare(
+                self.source_evidence["typed"], changed["typed"], "migration"
+            ), "wrong PG15 predicate was accepted")
+        else:
+            with _expect_state_error("target index metadata"):
+                verify_index_evidence(
+                    self.source_evidence, changed, target_form="migration"
+                )
+        witness.admin.sql(_migration_transaction())
+        witness.closed()
+        witness.scope()
+        self.assert_source_unchanged()
+
     @staticmethod
     def _database_metadata(scalar):
         return scalar(
@@ -377,7 +531,8 @@ class ExactSourceRecoveryPort(SourceRestorePort):
 
     @staticmethod
     def _role_evidence(scalar):
-        return scalar(
+        try:
+            result = json.loads(scalar(
             "SELECT jsonb_build_object('oid',oid,'name',rolname,'login',rolcanlogin,"
             "'superuser',rolsuper,'createdb',rolcreatedb,'createrole',rolcreaterole,"
             "'replication',rolreplication,'bypassrls',rolbypassrls,'config',rolconfig,"
@@ -386,7 +541,12 @@ class ExactSourceRecoveryPort(SourceRestorePort):
             "WHERE member=pg_roles.oid))::text "
             f"FROM pg_roles WHERE rolname='{APP}';",
             "postgres",
-        )
+            ))
+        except (TypeError, ValueError):
+            raise StateError("application role identity unavailable") from None
+        _require(isinstance(result, dict) and result.get("name") == APP,
+                 "application role identity unavailable")
+        return result
 
     def restore_previous(self, identity, verified_fd):
         self.verify_continuity(identity)
@@ -394,6 +554,9 @@ class ExactSourceRecoveryPort(SourceRestorePort):
                  "no positively classified candidate rejection")
         self.pin.verify(identity, verified_fd)
         _require(self.inventory() == self.candidate, "candidate source drift")
+        if self.scenario == "fd-mismatch":
+            with tempfile.TemporaryFile() as wrong:
+                self.pin.verify(identity, wrong.fileno())
         self.pin.verify(identity, verified_fd)
         with os.fdopen(os.dup(verified_fd), "rb") as stream:
             stream.seek(0)
@@ -421,14 +584,18 @@ class ExactSourceRecoveryPort(SourceRestorePort):
         self.pin.verify(identity, verified_fd)
         transaction = (
             b"BEGIN;\nDROP SCHEMA public CASCADE;\n" + bootstrap + sql
-            + f"\nDROP INDEX public.{quote(INDEX)};\n".encode()
-            + approved_index_ddl().encode() + b"\nCOMMIT;\n"
-        )
+            + b"\n" + _migration_rebuild_sql().encode("utf-8")
+            + (
+                b"\nSELECT 1/0;\n"
+                if self.scenario == "restore-transaction-failure" else b"\nCOMMIT;\n"
+            ))
         binary(
             ["exec", "-i", self.prep.database, "psql", "-X", "-v", "ON_ERROR_STOP=1",
              "-U", "postgres", "-d", DATABASE],
             input=transaction,
         )
+        if self.scenario == "postcommit-mismatch":
+            self.sql(f'UPDATE messages SET "read"=false WHERE id={self.message_id};')
         self.verify_continuity(identity)
         self.pin.verify(identity, verified_fd)
         self.restored = True
@@ -439,13 +606,13 @@ class ExactSourceRecoveryPort(SourceRestorePort):
         self.restored = self.inventory()
         restored_evidence = self.predicate_evidence()
         evidence = {
-            "predicate": restored_evidence[0],
+            "typed": typed_evidence(self.sql),
             "metadata": restored_evidence[1],
             "extensions": restored_evidence[2],
             "dependencies": dependency_evidence(self.sql),
         }
         assert_exact_post_restore(self.baseline, self.restored,
-                                  self.source_evidence, evidence)
+                                  self.source_evidence, evidence, source_shape=True)
         _require(self.sql(f'SELECT "read" FROM messages WHERE id={self.message_id};') == "t",
                  "confirmed GET not recovered")
         _require(self.flight.state() == self.flight_result["state"],
@@ -455,26 +622,54 @@ class ExactSourceRecoveryPort(SourceRestorePort):
         return True
 
 
-def rehearse_exact_source_recovery(preparation, message_id, flight):
-    port = ExactSourceRecoveryPort(preparation, message_id, flight)
+def rehearse_exact_source_recovery(preparation, message_id, flight, scenario="success"):
+    port = ExactSourceRecoveryPort(preparation, message_id, flight, scenario)
+    if scenario in {"wrong-predicate", "wrong-ddl"}:
+        pass
+    elif scenario not in {
+        "success", "restore-transaction-failure", "postcommit-mismatch", "fd-mismatch",
+    }:
+        raise StateError("unsupported recovery adversary")
     try:
         try:
             G5Lifecycle().execute(port.request, port)
         except RecoveryRequired as error:
-            _require(str(error) == (
-                "migration rejected; previous data restored, writers remain closed"
-            ), "unexpected lifecycle recovery result")
+            _require(scenario in RESTORED_SCENARIOS
+                     and str(error) == (
+                         "migration rejected; previous data restored, writers remain closed"
+                     ), "unexpected lifecycle recovery result")
+        except Exception as error:
+            expected = {
+                "restore-transaction-failure": "isolated binary Docker command failed",
+                "postcommit-mismatch": "post-commit exact source fingerprint mismatch",
+                "fd-mismatch": "backup descriptor identity changed",
+            }.get(scenario)
+            _require(expected is not None and expected in str(error),
+                     "unexpected recovery failure")
+            if scenario == "restore-transaction-failure":
+                _require(port.inventory() == port.candidate,
+                         "failed restore transaction did not retain the candidate")
+            elif scenario == "postcommit-mismatch":
+                _require(port.restored != port.baseline,
+                         "post-commit mismatch was not observed")
+            else:
+                _require(port.candidate is not None and port.inventory() == port.candidate,
+                         "FD mismatch mutated the candidate source")
         else:
             raise StateError("source rejection did not remain closed")
-        _require(port.outcome == "exact_source_restore_verified",
-                 "post-commit exact source verification failed")
         _require(CutoverStore(port.request.host_root).show().phase is Phase.RECOVERY_REQUIRED,
                  "source recovery phase missing")
+        _require(port.verify_drain() is True, "writers reopened after recovery outcome")
+        if scenario in RESTORED_SCENARIOS:
+            _require(port.outcome == "exact_source_restore_verified",
+                     "post-commit exact source verification failed")
         port.check_source()
         print(json.dumps({
-            "outcome": port.outcome,
+            "outcome": port.outcome or scenario,
             "source_catalog_sha256": port.baseline["hash"],
-            "restored_catalog_sha256": port.restored["hash"],
+            "restored_catalog_sha256": (
+                port.restored["hash"] if isinstance(port.restored, dict) else None
+            ),
             "same_source": True,
             "same_container_volume_role": True,
             "independent_witness": port.witness_result,
@@ -494,10 +689,11 @@ def main(argv=None):
         return 2
     parser = argparse.ArgumentParser()
     parser.add_argument("workspace")
+    parser.add_argument("--scenario", choices=sorted(LIVE_SCENARIOS), default="success")
     args = parser.parse_args(argv)
     try:
         run_case(args.workspace, in_flight=True, source_restore=True,
-                 recovery_rehearsal=rehearse_exact_source_recovery)
+                 exact_source_recovery=True, recovery_scenario=args.scenario)
     except Exception as error:
         print(f"exact source recovery failed closed: {error}", file=sys.stderr)
         return 1
