@@ -253,6 +253,22 @@ def test_runner_refuses_non_hosted_environment(monkeypatch):
     assert recovery.main(["/tmp/unstarted-g5-fixture"]) == 2
 
 
+def test_runner_forwards_exact_recovery_scenario(monkeypatch, tmp_path):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    calls = []
+    monkeypatch.setattr(recovery, "run_case",
+                        lambda *args, **kwargs: calls.append((args, kwargs)))
+    assert recovery.main([str(tmp_path), "--scenario", "wrong-predicate"]) == 0
+    assert calls == [((str(tmp_path),), {
+        "in_flight": True,
+        "source_restore": True,
+        "exact_source_recovery": True,
+        "exact_recovery_scenario": "wrong-predicate",
+    })]
+
+
 def test_live_adversaries_separate_recovery_from_expected_fail_closed_cases():
     assert recovery.RESTORED_SCENARIOS == {
         "success", "wrong-predicate", "wrong-ddl",

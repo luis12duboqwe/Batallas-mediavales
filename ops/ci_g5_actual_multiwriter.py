@@ -602,7 +602,9 @@ def run_case(workspace, *, in_flight=False, source_restore=False,
                 }
             else:
                 from ops.ci_g5_multiwriter_source_restore import rehearse_source_restore
+                preserve_fixture = True
                 rehearse_source_restore(port, mid, flight)
+                preserve_fixture = False
             if checkout_sha() != sha:
                 raise StateError("checkout changed during source restore")
             return

@@ -693,7 +693,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         run_case(args.workspace, in_flight=True, source_restore=True,
-                 exact_source_recovery=True, recovery_scenario=args.scenario)
+                 exact_source_recovery=True, exact_recovery_scenario=args.scenario)
     except Exception as error:
         print(f"exact source recovery failed closed: {error}", file=sys.stderr)
         return 1
