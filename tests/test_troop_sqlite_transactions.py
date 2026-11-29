@@ -175,3 +175,30 @@ def test_completion_refreshes_stale_troop_count(transactions, db_session):
         other.commit()
         assert len(troops.process_troop_queues(stale)) == 1
         assert troop.quantity == 23
+
+
+@pytest.mark.parametrize("initial", [None, 10])
+def test_two_due_batches_same_troop_preserve_both_increments(transactions, db_session, initial):
+    Session, city_id, _, _ = transactions
+    if initial is not None:
+        db_session.add(models.Troop(city_id=city_id, unit_type="basic_infantry", quantity=initial))
+    db_session.query(models.PremiumStatus).one().second_troop_queue = True
+    rows = [models.TroopQueue(city_id=city_id, troop_type="basic_infantry", amount=amount,
+                            finish_time=NOW + timedelta(seconds=offset), paid_cost={"wood": 100})
+            for amount, offset in ((2, -2), (3, -1), (7, 60))]
+    db_session.add_all(rows)
+    db_session.commit()
+    due = [row.id for row in rows[:2]]
+    future = rows[2].id
+    with Session() as worker:
+        assert worker.autoflush is False
+        if initial is not None:
+            # Exercise the identity map refresh path with an already loaded row.
+            worker.query(models.Troop).filter_by(city_id=city_id).one()
+        completed = troops.process_troop_queues(worker, now=NOW)
+        assert [row["amount"] for row in completed] == [2, 3]
+        assert troops.process_troop_queues(worker, now=NOW) == []
+    with Session() as check:
+        assert check.query(models.Troop).filter_by(city_id=city_id, unit_type="basic_infantry").one().quantity == (initial or 0) + 5
+        assert all(check.get(models.TroopQueue, qid) is None for qid in due)
+        assert check.get(models.TroopQueue, future).amount == 7

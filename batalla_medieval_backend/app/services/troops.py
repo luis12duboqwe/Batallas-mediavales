@@ -299,6 +299,9 @@ def process_troop_queues(
             db.flush()
 
         troop.quantity += queue_entry.amount
+        # autoflush=False sessions must persist this increment before another
+        # queue refreshes the same identity with populate_existing().
+        db.flush()
         internal_info.append(
             {
                 "city_id": queue_entry.city_id,
