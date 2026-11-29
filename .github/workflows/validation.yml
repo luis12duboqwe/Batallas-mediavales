@@ -414,7 +414,7 @@ jobs:
         env:
           CI: "true"
         run: python3 -m ops.ci_g5_integrated_runtime
-      - name: Rehearse actual multiwriter drain and closed snapshot (partial G5)
+      - name: Rehearse actual multiwriter in-flight job and closed snapshot (partial G5)
         timeout-minutes: 25
         env:
           CI: "true"
@@ -424,7 +424,17 @@ jobs:
           docker pull nginx:alpine
           workspace="$(mktemp -d "$RUNNER_TEMP/g5-multiwriter.XXXXXX")"
           chmod 700 "$workspace"
-          python3 -m ops.ci_g5_actual_multiwriter "$workspace"
+          python3 -m ops.ci_g5_multiwriter_lifecycle "$workspace"
+          rmdir "$workspace"
+      - name: Rehearse same-source multiwriter rollback with verified FD (partial G5)
+        timeout-minutes: 25
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-source-restore.XXXXXX")"
+          chmod 700 "$workspace"
+          python3 -m ops.ci_g5_multiwriter_lifecycle "$workspace" --source-restore
           rmdir "$workspace"
       - name: Rehearse verified-FD restore bridge on disposable PG15 (partial G5)
         timeout-minutes: 25
