@@ -50,9 +50,26 @@ Los grupos de llamadores que hay que revisar juntos son:
 
 La estructura propuesta es reservar el escritor SQLite **al comienzo de cada operación completa**, antes de leer filas de cola, oferta, ciudad o condiciones de autorización relevantes; después releer y validar en esa misma transacción. En PostgreSQL mantener bloqueos de filas y definir un orden global compatible con trabajadores, cancelaciones y ciclo de vida; las ciudades múltiples deben ordenarse de forma estable. La liquidación y transición deben operar sobre las mismas filas reclamadas o un mismo corte temporal. Un conflicto de snapshot, deadlock o error transitorio solo puede reiniciar la **operación completa** desde su propietario, con rollback y límite, si se sabe que el commit no se realizó; nunca hacer rollback/reintento dentro de un helper que recibe una transacción ajena. Un fallo posterior al commit requiere tratamiento separado o idempotencia, pues repetir el pago o transporte puede duplicarlo. Cancelar/completar/aceptar debe reclamar una única fila y comprobar el ganador antes del reembolso o creación de movimientos. La solución también debe cubrir liquidación, costes, límites de almacenamiento, mundo y efectos posteriores al commit.
 
-Esta coordinación requiere cambios transversales y no se ha aplicado una reserva parcial. Antes de considerarla corregida hacen falta regresiones deterministas de lectura frente a pago y dos pagos, cancelación frente a cancelación/completado, aceptación frente a cancelación, recompensa frente a pago y reclamación concurrente, pausa/reanudación frente a operaciones económicas, y filas que vencen entre liquidación y transición, tanto con SQLite WAL (incluyendo `BEGIN` explícito y comportamiento por defecto) como PostgreSQL 15, además de la matriz estricta de navegador. En esta auditoría solo se ejecutaron suites existentes: SQLite 22 aprobadas; PostgreSQL 15.20 18 aprobadas y 3 omitidas específicas de SQLite. No prueban la corrección de los entrelazados pendientes.
+Esta coordinación requiere cambios transversales. Antes de considerar corregida toda la economía hacen falta regresiones deterministas de lectura frente a pago y dos pagos, cancelación frente a cancelación/completado, aceptación frente a cancelación, recompensa frente a pago y reclamación concurrente, pausa/reanudación frente a operaciones económicas, y filas que vencen entre liquidación y transición, tanto con SQLite WAL (incluyendo `BEGIN` explícito y comportamiento por defecto) como PostgreSQL 15, además de la matriz estricta de navegador. En la auditoría previa solo se ejecutaron suites existentes: SQLite 22 aprobadas; PostgreSQL 15.20 18 aprobadas y 3 omitidas específicas de SQLite. No prueban la corrección de los entrelazados pendientes.
+
+**Primer tramo de construcción:** creación, cancelación y completado reservan el escritor SQLite antes de leer el estado autoritativo de ciudad o cola; PostgreSQL conserva sus bloqueos de filas. El servicio de premium puede confirmar la creación de su estado antes de esa reserva, por lo que la operación vuelve a validar ciudad y mundo después. Las regresiones WAL ejercitan lectura/pago, dos pagos distintos, doble cancelación y cancelación/completado en ambos órdenes; un snapshot WAL explícito obsoleto falla con `SQLITE_BUSY_SNAPSHOT` y debe reiniciarse desde el propietario, sin reintentar un commit. Una reserva sin resultados se libera si la transacción física y los cambios no pertenecían ya al llamador; de otro modo el llamador debe terminarla. Esto solo protege las operaciones de construcción entre sí y frente a lecturas de producción: **no** protege frente a los demás escritores económicos enumerados arriba ni resuelve la coordinación global o los efectos post-commit.
+
+En SQLite, si hay cambios pendientes de ciudad, edificio o cola, se rechaza la operación antes de aplicarlos: podrían basarse en saldos obsoletos, incluso con una transacción física iniciada después de la lectura. El llamador debe descartarlos y reiniciar la operación completa con una transacción adecuada; no se reintentan automáticamente. La comprobación no valida cambios ya enviados o confirmados por otros llamadores. Con una sesión vinculada a una conexión, una transacción ya presente se considera del llamador por precaución, incluso si la sesión inició la conexión; el llamador debe terminarla también tras un resultado vacío.
 
 ## Reproducir
+
+### Regresiones SQLite de construcción
+
+Con el entorno Python del backend ya instalado, desde la raíz del repositorio:
+
+```bash
+test_db_dir="$(mktemp -d)"
+DATABASE_URL="sqlite:///$test_db_dir/test.db" PYTHONDONTWRITEBYTECODE=1 \
+  python -m pytest -q tests/test_building_sqlite_transactions.py
+rm -rf "$test_db_dir"
+```
+
+La suite usa WAL y sesiones independientes, y omite sus casos si el motor no es SQLite. Los tests PostgreSQL de concurrencia existentes requieren una base PostgreSQL de pruebas separada; no deben apuntar a producción.
 
 ### Arnés CI aislado
 

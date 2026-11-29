@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Dict, List
 
+from sqlalchemy import false, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session, selectinload
 
 from .. import models
@@ -125,13 +127,33 @@ def queue_upgrade(db: Session, city: models.City, building_name: str) -> models.
     """Quote, pay and queue one building target level atomically."""
 
     world_lifecycle.require_world_open(db, city.world_id)
-
     if building_name not in BUILDING_COSTS:
         raise ValueError(f"Unknown building type: {building_name}")
     if not _building_allowed(city, building_name):
         raise ValueError("Building is not available in camps")
 
+    _reject_pending_economy(db)
+    city_id, owner_id, world_id = city.id, city.owner_id, city.world_id
     status = premium_service.get_or_create_status(db, city.owner)
+
+    owned_reservation = _reserve_sqlite_writer(db)
+    try:
+        if db.get_bind().dialect.name == "sqlite":
+            db.flush()
+            city = db.query(models.City).filter_by(
+                id=city_id, owner_id=owner_id, world_id=world_id
+            ).populate_existing().one_or_none()
+            if city is None:
+                raise ValueError("City not found")
+            if not db.is_modified(status):
+                db.refresh(status)
+        world_lifecycle.require_world_open(db, world_id)
+        if not _building_allowed(city, building_name):
+            raise ValueError("Building is not available in camps")
+    except ValueError:
+        if owned_reservation:
+            db.rollback()
+        raise
 
     city, production_gains = production.lock_and_recalculate_resources(db, city)
     db.expire(city, ["buildings"])
@@ -290,11 +312,44 @@ def _run_completion_side_effects(db: Session, info: dict) -> None:
         )
 
 
+def _reject_pending_economy(db: Session) -> None:
+    if db.get_bind().dialect.name != "sqlite":
+        return
+    pending = db.new.union(db.deleted).union(
+        obj for obj in db.dirty if db.is_modified(obj)
+    )
+    if any(isinstance(obj, (models.City, models.Building, models.BuildingQueue)) for obj in pending):
+        raise RuntimeError("Pending building economy changes must be resolved by the caller")
+
+
+def _reserve_sqlite_writer(db: Session) -> bool:
+    bind = db.get_bind()
+    if bind.dialect.name == "sqlite":
+        _reject_pending_economy(db)
+        transaction = db.get_transaction()
+        external_transaction = isinstance(bind, Connection) and bind.in_transaction()
+        connection = db.connection()
+        owned = not connection.connection.driver_connection.in_transaction and not (
+            db.new or db.dirty or db.deleted
+        ) and not external_transaction and (
+            transaction is None or transaction.origin.name == "AUTOBEGIN"
+        )
+        with db.no_autoflush:
+            db.execute(
+                update(models.BuildingQueue)
+                .where(false())
+                .values(id=models.BuildingQueue.id)
+                .execution_options(synchronize_session=False)
+            )
+        return owned
+    return False
+
+
 def process_building_queues(db: Session) -> List[dict]:
     """Finalize each due queue at most once across concurrent processors."""
 
     now = utc_now()
-    finished_queues = (
+    query = (
         db.query(models.BuildingQueue)
         .filter(
             models.BuildingQueue.finish_time <= now,
@@ -309,9 +364,17 @@ def process_building_queues(db: Session) -> List[dict]:
         .options(selectinload(models.BuildingQueue.city))
         .order_by(models.BuildingQueue.id.asc())
         .with_for_update(skip_locked=True)
-        .all()
     )
+    if db.get_bind().dialect.name == "sqlite" and query.first() is None:
+        return []
+    owned_reservation = _reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        db.flush()
+        query = query.populate_existing()
+    finished_queues = query.all()
     if not finished_queues:
+        if owned_reservation:
+            db.rollback()
         return []
 
     finished_info: List[dict] = []
@@ -435,7 +498,7 @@ def process_building_queues(db: Session) -> List[dict]:
 def cancel_building_queue(db: Session, queue_id: int, user_id: int) -> bool:
     """Cancel a future queue and refund 80% of the exact recorded payment."""
 
-    queue_entry = (
+    query = (
         db.query(models.BuildingQueue)
         .join(models.City)
         .filter(
@@ -443,13 +506,26 @@ def cancel_building_queue(db: Session, queue_id: int, user_id: int) -> bool:
             models.City.owner_id == user_id,
         )
         .with_for_update()
-        .first()
     )
+    if db.get_bind().dialect.name == "sqlite" and query.first() is None:
+        return False
+    owned_reservation = _reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        db.flush()
+        query = query.populate_existing()
+    queue_entry = query.first()
     if not queue_entry:
+        if owned_reservation:
+            db.rollback()
         return False
 
     queue_city = db.query(models.City).filter(models.City.id == queue_entry.city_id).one()
-    world_lifecycle.require_world_open(db, queue_city.world_id)
+    try:
+        world_lifecycle.require_world_open(db, queue_city.world_id)
+    except ValueError:
+        if owned_reservation:
+            db.rollback()
+        raise
 
     if _as_utc(queue_entry.finish_time) <= _as_utc(utc_now()):
         db.rollback()
