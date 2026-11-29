@@ -559,6 +559,7 @@ def send_mass_message(
     subject: str,
     content: str,
 ):
+    expected_auth_version = sender.auth_version
     subject = str(subject).strip()
     content = str(content).strip()
     if not subject or not content:
@@ -597,15 +598,26 @@ def send_mass_message(
             db.query(models.User)
             .filter(models.User.id.in_(recipient_ids))
             .order_by(models.User.id.asc())
-            .with_for_update()
+            .with_for_update(key_share=True)
+            .execution_options(compiled_cache=None)
             .populate_existing()
             .all()
         )
         recipients_by_id = {recipient.id: recipient for recipient in recipients}
-        if sender.id not in recipients_by_id:
+        locked_sender = recipients_by_id.get(sender.id)
+        if locked_sender is None:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Sender is no longer an alliance member",
+            )
+        if (
+            locked_sender.is_frozen
+            or locked_sender.auth_version != expected_auth_version
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Could not validate credentials",
+                headers={"WWW-Authenticate": "Bearer"},
             )
 
         premium_statuses = (

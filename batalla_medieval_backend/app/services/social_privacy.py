@@ -39,7 +39,8 @@ def _lock_privacy_scope(db: Session, blocker_id: int, blocked_id: int,
         db.query(models.User.id)
         .filter(models.User.id.in_(sorted({blocker_id, blocked_id})))
         .order_by(models.User.id.asc())
-        .with_for_update()
+        .with_for_update(key_share=True)
+        .execution_options(compiled_cache=None)
         .all()
     )
     return True, {row[0] for row in participants}

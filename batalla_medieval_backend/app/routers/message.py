@@ -105,6 +105,7 @@ def send_message(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    expected_auth_version = current_user.auth_version
     subject = _normalize_text(payload.subject, "Subject")
     content = _normalize_text(payload.content, "Content")
     world_id = _active_world_id(db, current_user)
@@ -142,7 +143,8 @@ def send_message(
         db.query(models.User)
         .filter(models.User.id.in_((current_user.id, receiver.id)))
         .order_by(models.User.id.asc())
-        .with_for_update()
+        .with_for_update(key_share=True)
+        .execution_options(compiled_cache=None)
         .populate_existing()
         .all()
     )
@@ -151,6 +153,13 @@ def send_message(
     receiver = users_by_id.get(receiver.id)
     if sender is None or receiver is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if sender.is_frozen or sender.auth_version != expected_auth_version:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     if _active_world_id(db, sender) != world_id:
         raise HTTPException(status_code=409, detail="Active world changed")
     if not _user_in_world(db, receiver.id, world_id):

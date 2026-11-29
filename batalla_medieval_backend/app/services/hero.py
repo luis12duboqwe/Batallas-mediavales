@@ -64,10 +64,17 @@ def get_hero(db: Session, user_id: int, world_id: int | None = None) -> models.H
         db.rollback()
         raise ValueError("Hero requires an owned city in this world")
 
-    # The world lock serializes lifecycle-sensitive writers; the user lock
-    # serializes first creation for this user. SQLite ignores row locks, so the
-    # unique constraint plus IntegrityError replay below remains necessary.
-    db.query(models.User).filter(models.User.id == user_id).with_for_update().one()
+    # NO KEY UPDATE serializes with account changes while remaining compatible
+    # with foreign-key KEY SHARE locks from audit and social writes. SQLite
+    # ignores row locks, so the unique constraint and IntegrityError replay
+    # remain necessary.
+    (
+        db.query(models.User)
+        .filter(models.User.id == user_id)
+        .with_for_update(key_share=True)
+        .execution_options(compiled_cache=None)
+        .one()
+    )
     hero = (
         db.query(models.Hero)
         .filter(

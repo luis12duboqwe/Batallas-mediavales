@@ -1521,7 +1521,9 @@ def test_privacy_world_lock_precedes_participants_during_message_send(db_session
 
     def observe(connection, cursor, statement, parameters, context, executemany):
         sql = statement.lower()
-        if threading.current_thread().name != "g7-privacy-writer" or "for update" not in sql:
+        if threading.current_thread().name != "g7-privacy-writer" or not any(
+            lock_clause in sql for lock_clause in ("for update", "for no key update")
+        ):
             return
         if "worlds" in sql:
             lock_order.append("world")
@@ -1851,3 +1853,440 @@ def test_hero_lazy_creation_waits_for_world_before_social_user_locks(
             world_id=world.id,
             channel="private",
         ).count() == 1
+
+
+def _admin_social_pair(db_session, world, ordering, suffix):
+    def create_user(name, *, is_admin=False):
+        created = models.User(
+            username=f"g7_freeze_{name}_{suffix}",
+            email=f"g7-freeze-{name}-{suffix}@example.com",
+            hashed_password="placeholder",
+            is_verified=True,
+            is_admin=is_admin,
+            world_id=world.id,
+        )
+        db_session.add(created)
+        db_session.flush()
+        return created
+
+    if ordering == "admin_first":
+        admin = create_user("admin", is_admin=True)
+        target = create_user("target")
+    else:
+        target = create_user("target")
+        admin = create_user("admin", is_admin=True)
+    _joined(db_session, admin, world)
+    _joined(db_session, target, world)
+    db_session.commit()
+    return admin, target
+
+
+def _wait_for_backend_block(blocker_pid, waiting_pid, completed):
+    deadline = time.monotonic() + 6
+    with engine.connect() as observer:
+        while time.monotonic() < deadline:
+            blocked = observer.execute(
+                text("SELECT :blocker = ANY(pg_blocking_pids(:waiting))"),
+                {"blocker": blocker_pid, "waiting": waiting_pid},
+            ).scalar_one()
+            observer.rollback()
+            if blocked:
+                return
+            assert not completed.is_set(), "Social writer completed instead of waiting"
+            time.sleep(0.02)
+    raise AssertionError("PostgreSQL did not show the social writer blocked by admin freeze")
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="Requires PostgreSQL row locks")
+@pytest.mark.parametrize(
+    "operation",
+    ["private_http", "private_websocket", "mass_message", "privacy_block"],
+)
+@pytest.mark.parametrize("ordering", ["admin_first", "target_first"])
+def test_admin_freeze_audit_does_not_deadlock_social_foreign_keys(
+    db_session,
+    user,
+    client,
+    operation,
+    ordering,
+):
+    from sqlalchemy import event
+    from starlette.websockets import WebSocketDisconnect
+
+    from app.database import get_db
+    from app.main import app
+    from app.routers import message as message_router
+    from app.routers.auth import create_access_token
+    from app.services import admin as admin_service
+    from app.services import social_privacy
+
+    world = db_session.query(models.World).first()
+    admin, target = _admin_social_pair(db_session, world, ordering, operation)
+    initial_auth_version = target.auth_version
+    target_username = target.username
+    alliance = None
+    if operation == "mass_message":
+        alliance = _alliance(db_session, world, admin, target)
+
+    previous_db_override = app.dependency_overrides.get(get_db)
+    if operation == "private_websocket":
+        def isolated_db():
+            session = SessionLocal()
+            try:
+                yield session
+            finally:
+                session.rollback()
+                session.close()
+
+        app.dependency_overrides[get_db] = isolated_db
+
+    admin_locked = threading.Event()
+    release_admin = threading.Event()
+    social_lock_started = threading.Event()
+    social_done = threading.Event()
+    socket_ready = threading.Event()
+    send_socket_message = threading.Event()
+    backend_pids = {}
+    social_lock_sql = []
+    outcomes = []
+    errors = []
+    result_lock = threading.Lock()
+
+    def set_lock_timeout(connection, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if "users" in sql and ("for update" in sql or "for no key update" in sql):
+            cursor.execute("SET LOCAL lock_timeout = '8s'")
+            cursor.execute("SET LOCAL statement_timeout = '12s'")
+
+    def pause_admin_after_target_lock(connection, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if (
+            threading.current_thread().name == "g7-admin-freeze"
+            and "users" in sql
+            and "for update" in sql
+        ):
+            backend_pids["admin"] = connection.connection.driver_connection.info.backend_pid
+            admin_locked.set()
+            if not release_admin.wait(timeout=10):
+                raise TimeoutError("test did not release the admin freeze lock")
+
+    def observe_social_user_lock(connection, cursor, statement, parameters, context, executemany):
+        sql = statement.lower()
+        if "users" in sql and "for no key update" in sql:
+            backend_pids["social"] = connection.connection.driver_connection.info.backend_pid
+            social_lock_sql.append(sql)
+            social_lock_started.set()
+
+    def freeze_target():
+        session = SessionLocal()
+        try:
+            admin_user = session.query(models.User).filter_by(id=admin.id).one()
+            admin_service.set_user_freeze(
+                session,
+                target.id,
+                is_frozen=True,
+                reason="G7 concurrency probe",
+                admin_user=admin_user,
+            )
+            with result_lock:
+                outcomes.append(("frozen",))
+        except Exception as exc:
+            session.rollback()
+            with result_lock:
+                errors.append(exc)
+        finally:
+            session.close()
+
+    def write_social_operation():
+        session = SessionLocal()
+        try:
+            if operation == "private_http":
+                sender = session.query(models.User).filter_by(id=target.id).one()
+                message_router.send_message(
+                    schemas.MessageCreate(
+                        receiver_id=admin.id,
+                        subject="G7 freeze interleaving",
+                        content="One private request racing with freeze",
+                    ),
+                    session,
+                    sender,
+                )
+                result = ("private_sent",)
+            elif operation == "mass_message":
+                sender = session.query(models.User).filter_by(id=admin.id).one()
+                alliance_service.send_mass_message(
+                    session,
+                    alliance.id,
+                    sender,
+                    "G7 freeze interleaving",
+                    "One alliance mass send racing with freeze",
+                )
+                result = ("mass_sent",)
+            else:
+                social_privacy.block_user(session, admin.id, target.id, world.id)
+                result = ("blocked",)
+            with result_lock:
+                outcomes.append(result)
+        except HTTPException as exc:
+            session.rollback()
+            with result_lock:
+                outcomes.append(("http_error", exc.status_code))
+        except Exception as exc:
+            session.rollback()
+            with result_lock:
+                errors.append(exc)
+        finally:
+            session.close()
+            social_done.set()
+
+    def write_websocket_message():
+        token = create_access_token(
+            {"sub": target_username, "type": "access", "ver": initial_auth_version}
+        )
+        try:
+            with client.websocket_connect(
+                f"/chat/private?token={token}&receiver_id={admin.id}"
+            ) as socket:
+                socket_ready.set()
+                if not send_socket_message.wait(timeout=10):
+                    raise TimeoutError("test did not trigger the WebSocket send")
+                socket.send_json({"content": "One WebSocket message racing with freeze"})
+                try:
+                    response = socket.receive_json()
+                    with result_lock:
+                        outcomes.append(("websocket_response", response))
+                except WebSocketDisconnect as exc:
+                    with result_lock:
+                        outcomes.append(("websocket_disconnect", exc.code))
+        except Exception as exc:
+            with result_lock:
+                errors.append(exc)
+        finally:
+            social_done.set()
+
+    event.listen(engine, "before_cursor_execute", set_lock_timeout)
+    event.listen(engine, "after_cursor_execute", pause_admin_after_target_lock)
+    event.listen(engine, "before_cursor_execute", observe_social_user_lock)
+    freeze_thread = threading.Thread(target=freeze_target, name="g7-admin-freeze")
+    social_thread = None
+    try:
+        if operation == "private_websocket":
+            social_thread = threading.Thread(
+                target=write_websocket_message,
+                name="g7-freeze-websocket-writer",
+            )
+            social_thread.start()
+            assert socket_ready.wait(timeout=5), "private WebSocket did not connect"
+
+        freeze_thread.start()
+        assert admin_locked.wait(timeout=5), "admin did not lock the target user"
+
+        if operation != "private_websocket":
+            social_thread = threading.Thread(
+                target=write_social_operation,
+                name="g7-freeze-social-writer",
+            )
+            social_thread.start()
+        else:
+            send_socket_message.set()
+
+        assert social_lock_started.wait(timeout=5), "social write did not request its user locks"
+        _wait_for_backend_block(
+            backend_pids["admin"],
+            backend_pids["social"],
+            social_done,
+        )
+    finally:
+        release_admin.set()
+        send_socket_message.set()
+        freeze_thread.join(timeout=12)
+        if social_thread is not None:
+            social_thread.join(timeout=12)
+        event.remove(engine, "before_cursor_execute", set_lock_timeout)
+        event.remove(engine, "after_cursor_execute", pause_admin_after_target_lock)
+        event.remove(engine, "before_cursor_execute", observe_social_user_lock)
+        if operation == "private_websocket":
+            if previous_db_override is None:
+                app.dependency_overrides.pop(get_db, None)
+            else:
+                app.dependency_overrides[get_db] = previous_db_override
+
+    assert not freeze_thread.is_alive(), "Admin freeze/audit deadlocked"
+    assert social_thread is not None and not social_thread.is_alive(), "Social writer deadlocked"
+    assert errors == [], [repr(error) for error in errors]
+    assert outcomes.count(("frozen",)) == 1
+    assert len(social_lock_sql) == 1
+    assert "for no key update" in social_lock_sql[0]
+
+    db_session.expire_all()
+    frozen_target = db_session.query(models.User).filter_by(id=target.id).one()
+    assert frozen_target.is_frozen is True
+    assert frozen_target.auth_version == initial_auth_version + 1
+    assert (
+        db_session.query(models.Log)
+        .filter_by(action="set_user_freeze", target_id=target.id)
+        .count()
+        == 1
+    )
+    if operation == "private_http":
+        assert ("http_error", 401) in outcomes
+        assert db_session.query(models.Message).count() == 0
+        assert db_session.query(models.Notification).count() == 0
+    elif operation == "private_websocket":
+        assert ("websocket_disconnect", 1008) in outcomes
+        assert db_session.query(models.ChatMessage).count() == 0
+    elif operation == "mass_message":
+        assert ("mass_sent",) in outcomes
+        assert db_session.query(models.Message).filter_by(world_id=world.id).count() == 2
+        assert db_session.query(models.Notification).count() == 2
+    else:
+        assert ("blocked",) in outcomes
+        assert (
+            db_session.query(models.UserBlock)
+            .filter_by(blocker_id=admin.id, blocked_id=target.id, world_id=world.id)
+            .count()
+            == 1
+        )
+        assert db_session.query(models.Message).count() == 0
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="Requires PostgreSQL row locks")
+@pytest.mark.parametrize("ordering", ["admin_first", "target_first"])
+def test_hero_lazy_user_lock_allows_admin_audit_foreign_key(db_session, user, ordering):
+    import threading
+
+    from sqlalchemy import event
+
+    from app.services import admin as admin_service
+
+    world = db_session.query(models.World).first()
+    admin, target = _admin_social_pair(db_session, world, ordering, "hero")
+    city = models.City(
+        name=f"G7 freeze hero city {ordering}",
+        owner_id=admin.id,
+        world_id=world.id,
+        x=72,
+        y=72,
+    )
+    db_session.add(city)
+    db_session.commit()
+
+    db_session.query(models.Hero).filter_by(user_id=admin.id, world_id=world.id).delete(
+        synchronize_session=False
+    )
+    db_session.commit()
+    assert (
+        db_session.query(models.Hero)
+        .filter_by(user_id=admin.id, world_id=world.id)
+        .count()
+        == 0
+    )
+
+    lock_sql = []
+    caller_thread = threading.get_ident()
+
+    def observe_hero_user_lock(connection, cursor, statement, parameters, context, executemany):
+        if (
+            threading.get_ident() == caller_thread
+            and connection.info.get("capture_hero_user_lock")
+            and "users" in statement.lower()
+        ):
+            lock_sql.append(statement.lower())
+
+    event.listen(engine, "before_cursor_execute", observe_hero_user_lock)
+    hero_session = SessionLocal()
+    hero_connection = hero_session.connection()
+    connection_info = hero_connection.info
+    connection_info["capture_hero_user_lock"] = True
+    try:
+        hero = hero_service.get_hero(hero_session, admin.id, world.id)
+    finally:
+        connection_info.pop("capture_hero_user_lock", None)
+        hero_session.close()
+        event.remove(engine, "before_cursor_execute", observe_hero_user_lock)
+    assert hero.world_id == world.id
+    assert lock_sql and all(
+        "for no key update" in statement for statement in lock_sql
+    ), lock_sql
+
+    hero_lock_session = SessionLocal()
+    freeze_session = SessionLocal()
+    try:
+        hero_lock_session.execute(text("SET LOCAL lock_timeout = '3s'"))
+        hero_lock_session.execute(
+            text("SELECT id FROM users WHERE id = :user_id FOR NO KEY UPDATE"),
+            {"user_id": admin.id},
+        ).one()
+        freeze_session.execute(text("SET LOCAL lock_timeout = '3s'"))
+        admin_user = freeze_session.query(models.User).filter_by(id=admin.id).one()
+        admin_service.set_user_freeze(
+            freeze_session,
+            target.id,
+            is_frozen=True,
+            reason="G7 hero audit FK probe",
+            admin_user=admin_user,
+        )
+    finally:
+        hero_lock_session.rollback()
+        hero_lock_session.close()
+        freeze_session.close()
+
+    db_session.expire_all()
+    assert db_session.query(models.Hero).filter_by(user_id=admin.id, world_id=world.id).count() == 1
+    assert (
+        db_session.query(models.Log)
+        .filter_by(action="set_user_freeze", target_id=target.id)
+        .count()
+        == 1
+    )
+
+
+@pytest.mark.parametrize("lifecycle", ["paused", "closed"])
+def test_admin_freeze_remains_available_when_private_sends_are_world_gated(
+    db_session,
+    user,
+    lifecycle,
+):
+    from app.routers import message as message_router
+    from app.services import admin as admin_service
+
+    world = db_session.query(models.World).first()
+    admin, target = _admin_social_pair(db_session, world, "admin_first", lifecycle)
+    world.lifecycle_status = lifecycle
+    world.is_active = False
+    db_session.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        message_router.send_message(
+            schemas.MessageCreate(
+                receiver_id=admin.id,
+                subject="Paused-world freeze probe",
+                content="This write must be rejected before insertion",
+            ),
+            db_session,
+            target,
+        )
+    assert exc.value.status_code == 409
+    db_session.rollback()
+
+    admin_service.set_user_freeze(
+        db_session,
+        target.id,
+        is_frozen=True,
+        reason="World-independent admin freeze",
+        admin_user=admin,
+    )
+    db_session.expire_all()
+    assert db_session.query(models.User).filter_by(id=target.id).one().is_frozen is True
+    assert db_session.query(models.Message).count() == 0
+    assert db_session.query(models.Notification).count() == 0
+    assert (
+        db_session.query(models.Log)
+        .filter_by(action="set_user_freeze", target_id=target.id)
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(models.World).filter_by(id=world.id).one().lifecycle_status
+        == lifecycle
+    )
