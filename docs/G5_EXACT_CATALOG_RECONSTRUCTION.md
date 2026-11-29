@@ -155,3 +155,7 @@ desechables. Falta repetir el código final desde un commit limpio, verificar
 los casos adversarios restantes en PG15 y revisar sus límites antes de
 considerar cualquier uso fuera del laboratorio. El gate exacto y el NO-GO
 permanecen.
+
+## CI limpio verificado
+
+PR HEAD 3cfad5765d696fd810967caae5a8482bf78789b3, merge checkout e033dfc343fc3f4213f5e99fe09c4932a78a88c5, Validation 46293345148 8/8, Independent journeys 46293345136, Codex sin hallazgos. Job 141444705661: checkout_dirty=false, PG15.20; replay migration exact_verified=true, canonical_schema_exact=true y planner_fingerprint_exact=true para 0019 y 0020; casts explícitos rechazados; 60 pruebas live aprobadas. Resultados de destinos desechables, no de restauración en la misma fuente, no producción. Se sincroniza con #245 fusionado; CI nuevo pendiente.
