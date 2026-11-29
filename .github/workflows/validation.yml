@@ -454,6 +454,48 @@ jobs:
           for scenario in synthetic restore-failure drift historical; do
             python3 -m ops.ci_g5_verified_restore_bridge --scenario "$scenario"
           done
+      - name: Rehearse multiwriter commit and publication (partial G5)
+        timeout-minutes: 25
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          docker pull postgres:15-alpine
+          docker pull nginx:1.28-alpine
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-multiwriter-commit.XXXXXX")"
+          chmod 700 "$workspace"
+          for scenario in success precommit publication-lost; do
+            python3 -m ops.ci_g5_multiwriter_commit "$scenario" "$workspace"
+          done
+          rmdir "$workspace"
+      - name: Rehearse multiwriter replica and health failures (partial G5)
+        timeout-minutes: 25
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          docker pull postgres:15-alpine
+          docker pull nginx:1.28-alpine
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-multiwriter-commit.XXXXXX")"
+          chmod 700 "$workspace"
+          for scenario in start-failure health policy-drift receipt-altered replica-replaced; do
+            python3 -m ops.ci_g5_multiwriter_commit "$scenario" "$workspace"
+          done
+          rmdir "$workspace"
+      - name: Rehearse multiwriter edge and acknowledgement failures (partial G5)
+        timeout-minutes: 25
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          docker pull postgres:15-alpine
+          docker pull nginx:1.28-alpine
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-multiwriter-commit.XXXXXX")"
+          chmod 700 "$workspace"
+          for scenario in edge-failure lost-response lost-response-after-write; do
+            python3 -m ops.ci_g5_multiwriter_commit "$scenario" "$workspace"
+          done
+          rmdir "$workspace"
 
   images:
     name: Container images
