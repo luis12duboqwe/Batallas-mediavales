@@ -1,0 +1,49 @@
+# G5 exact same-source recovery rehearsal
+
+`ops/ci_g5_exact_source_recovery.py` is a hosted-CI-only, disposable PG15
+rehearsal. It reuses the real 2+2 backend/worker fixture, its durable edge and
+database write barriers, the pinned backup descriptor, and `G5Lifecycle`.
+It does not change workflows, production paths, or the successful 0020 upgrade
+path. It is not production authorization.
+
+The rehearsal captures the complete row and sequence inventory, catalog dump
+fingerprint, database/schema ACL evidence, the application-role identity,
+extensions, target-index metadata, dependency graph, and typed index predicate
+before the source archive is captured. An independently provisioned PG15
+witness restores that same verified archive first. It must retain the same
+non-target catalog, data, index metadata, dependencies, extensions, role and
+typed predicate; then it reconstructs the known 0019 index and verifies exact
+catalog and data fingerprints.
+
+Only the reviewed `0019_privacy_active_case_uniqueness.py` index operation is
+approved for reconstruction. The SQL is derived from and checked against its
+original index name, table, ordered key columns, uniqueness and both dialect
+predicates. The same-source restore drops/recreates that one index using the
+original predicate inside the existing restore transaction. The archive is
+verified from the descriptor held under `CutoverStore`'s restore lock, the
+source container/database/volume/system identifier and role remain pinned, and
+the barriers stay closed. No casts are stripped and no other catalog objects
+are normalized.
+
+After the transaction commits, the adapter requires exact row, sequence,
+database, namespace, catalog, and fingerprint equality plus exact index
+metadata/dependency evidence and typed predicate acceptance. A post-commit
+mismatch cannot roll back that already committed transaction: it leaves the
+source fenced in `RECOVERY_REQUIRED` and the rehearsal fails. This path never
+reopens writers. No restore is attempted after
+`COMMITTED_WRITERS_ALLOWED`.
+
+Run only in a GitHub-hosted CI job with Docker and the repository's existing
+Python dependencies:
+
+```bash
+workspace="$(mktemp -d "$RUNNER_TEMP/g5-exact-source.XXXXXX")"
+chmod 700 "$workspace"
+python3 -m ops.ci_g5_exact_source_recovery "$workspace"
+rmdir "$workspace"
+```
+
+The runner refuses non-hosted environments and creates no public port or
+external resource. A failed transactional restore leaves the candidate state
+and fixture evidence for diagnosis; it does not clean up an uncertain source.
+The maintainer must separately review and integrate any workflow invocation.

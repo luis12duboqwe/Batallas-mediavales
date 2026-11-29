@@ -407,8 +407,10 @@ def cleanup(project, network, ids):
     run(["network", "rm", network])
 
 
-def run_case(workspace, *, in_flight=False, source_restore=False):
+def run_case(workspace, *, in_flight=False, source_restore=False, recovery_rehearsal=None):
     require_hosted()
+    if recovery_rehearsal is not None and not source_restore:
+        raise StateError("custom recovery requires the source-restore fixture")
     sha = checkout_sha()
     base = Path(workspace)
     if (not base.is_absolute() or base.resolve() != base or base == ROOT or ROOT in base.parents):
@@ -442,6 +444,7 @@ def run_case(workspace, *, in_flight=False, source_restore=False):
     network_attempted = False
     image_attempted = False
     creation_pending = False
+    preserve_fixture = False
     clean = False
     try:
         image_attempted = True
@@ -582,8 +585,12 @@ def run_case(workspace, *, in_flight=False, source_restore=False):
             flight.start()
             port.in_flight = flight
         if source_restore:
-            from ops.ci_g5_multiwriter_source_restore import rehearse_source_restore
-            rehearse_source_restore(port, mid, flight)
+            if recovery_rehearsal is None:
+                from ops.ci_g5_multiwriter_source_restore import rehearse_source_restore
+                recovery_rehearsal = rehearse_source_restore
+            preserve_fixture = True
+            recovery_rehearsal(port, mid, flight)
+            preserve_fixture = False
             if checkout_sha() != sha:
                 raise StateError("checkout changed during source restore")
             return
@@ -693,13 +700,19 @@ def run_case(workspace, *, in_flight=False, source_restore=False):
         try:
             if creation_pending:
                 raise StateError("container creation outcome is uncertain")
-            if network is not None:
+            if preserve_fixture:
+                print(
+                    f"source recovery failed; fixture retained; project={project}; "
+                    f"workspace={root}",
+                    file=sys.stderr,
+                )
+            elif network is not None:
                 cleanup(project, network, ids)
-            elif network_attempted:
+            elif network_attempted and not preserve_fixture:
                 raise StateError("network creation outcome is uncertain")
-            if image is None and image_attempted:
+            if image is None and image_attempted and not preserve_fixture:
                 raise StateError("image build outcome is uncertain")
-            if image is not None:
+            if image is not None and not preserve_fixture:
                 row = image_inspect(tag)
                 if (row.get("Id") != image
                         or row.get("Config", {}).get("Labels", {}).get("medievol.g5.edge-fixture") != project):
