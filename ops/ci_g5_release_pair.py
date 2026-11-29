@@ -106,7 +106,8 @@ def _image_identity(row, sha, archive_sha256, runtime_sha256):
     if not isinstance(row, dict):
         raise StateError("release image inspection unavailable")
     image_id = row.get("Id")
-    labels = row.get("Config", {}).get("Labels")
+    config = row.get("Config")
+    labels = config.get("Labels") if isinstance(config, dict) else None
     if (not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id)
             or not isinstance(labels, dict)
             or labels.get("org.opencontainers.image.revision") != sha
@@ -202,7 +203,9 @@ def _build_archive_image(repo, sha, tag, _worktree_context, base_reference):
         if (_image_identity(row, sha, archive_sha, runtime_sha) != image_id
                 or row.get("Id") != image_id
                 or row.get("Config", {}).get("Labels", {}).get(
-                    "medievol.g5.base-image-ref") != base_reference):
+                    "medievol.g5.base-image-ref") != base_reference
+                or row.get("Config", {}).get("Labels", {}).get(
+                    "medievol.g5.dockerfile-sha256") != dockerfile_sha):
             raise StateError("built image ID or archive provenance changed")
         base_layers = transition._image(base_reference).get("RootFS", {}).get("Layers")
         image_layers = row.get("RootFS", {}).get("Layers")
@@ -244,7 +247,7 @@ def _pair_container(owner, compose_project, network, service, image, suffix, dat
     return identity
 
 
-def _service_rows(project):
+def _service_rows(project, *, strict=False):
     ids = transition.run([
         "ps", "--all", "--no-trunc", "--filter",
         "label=com.docker.compose.project=" + project, "--format", "{{.ID}}",
@@ -256,14 +259,17 @@ def _service_rows(project):
         row = transition._container(identity)
         if row.get("Id") != identity:
             raise StateError("release project container identity changed")
-        if row.get("Config", {}).get("Labels", {}).get(
-                "com.docker.compose.service") in _SERVICES:
+        service = row.get("Config", {}).get("Labels", {}).get(
+            "com.docker.compose.service")
+        if strict and service not in _SERVICES:
+            raise StateError("unexpected service in candidate release project")
+        if service in _SERVICES:
             rows.append(row)
     return rows
 
 
-def _require_service_ids(project, expected):
-    rows = _service_rows(project)
+def _require_service_ids(project, expected, *, strict=False):
+    rows = _service_rows(project, strict=strict)
     observed = {row["Id"] for row in rows}
     if observed != set(expected):
         raise StateError("unexpected backend or worker replica identity")
@@ -528,7 +534,7 @@ class PairTransitionPort(transition.TransitionPort):
         }
         if len(expected) != 4:
             raise StateError("duplicate candidate replica identity")
-        rows = _require_service_ids(self.project + "-candidate", expected)
+        rows = _require_service_ids(self.project + "-candidate", expected, strict=True)
         states = [row.get("State", {}) for row in rows]
         if all(state.get("Running") is True for state in states):
             live = _validate_inventory(
@@ -856,6 +862,12 @@ def run_case(scenario, workspace):
         raise StateError("workspace must be a caller-owned mode-0700 directory outside checkout")
     if PREVIOUS_SHA != "eafc5bbd5fdc9caad698db48cbb8ad80df942f0e":
         raise StateError("historical release SHA differs from reviewed source")
+    if subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "-e", PREVIOUS_SHA + "^{commit}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            check=False,
+    ).returncode != 0:
+        raise StateError("historical release object is absent; refusing network fetch")
     _IMAGE_META.clear()
     old_builder = transition._build_image
     old_port = transition.TransitionPort

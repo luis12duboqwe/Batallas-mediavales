@@ -26,9 +26,9 @@ maintainer.
 
 ## Ejecución manual pendiente de integración
 
-Usar solo un job **GitHub-hosted** con Docker local y el historial necesario
-para resolver el SHA histórico; el fixture existente busca ese objeto exacto si
-el checkout no lo tiene. Preparar un directorio privado fuera del checkout:
+Usar solo un job **GitHub-hosted** con Docker local y un checkout que ya
+contenga el objeto del SHA histórico. El fixture no hace `git fetch` ni usa
+credenciales GitHub para resolverlo. Preparar un directorio privado fuera del checkout:
 
 ```sh
 install -d -m 700 "$RUNNER_TEMP/g5-release-pair"
