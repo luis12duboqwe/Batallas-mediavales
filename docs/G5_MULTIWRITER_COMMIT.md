@@ -96,3 +96,7 @@ ejecutado el laboratorio Docker en GitHub-hosted CI desde este cambio.
 Por tanto, el resultado sigue siendo **NO-GO** hasta que todos los escenarios
 terminen correctamente en ese entorno y se revisen sus SHA y logs. No se
 afirma certificación operacional con pruebas unitarias ni con el CI anterior.
+
+## Validación alojada incorporada
+
+El mantenedor integra los once escenarios en tres pasos del job G5 operations recovery, sin alterar los gates anteriores, tras sincronizar con main 7bc45b5d2bb23e13323f0e19a9ddb38071dfff34. Pendientes de CI y revisión exacta. NO-GO.
