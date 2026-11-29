@@ -56,6 +56,10 @@ Esta coordinación requiere cambios transversales. Antes de considerar corregida
 
 En SQLite, si hay cambios pendientes de ciudad, edificio o cola, se rechaza la operación antes de aplicarlos: podrían basarse en saldos obsoletos, incluso con una transacción física iniciada después de la lectura. El llamador debe descartarlos y reiniciar la operación completa con una transacción adecuada; no se reintentan automáticamente. La comprobación no valida cambios ya enviados o confirmados por otros llamadores. Con una sesión vinculada a una conexión, una transacción ya presente se considera del llamador por precaución, incluso si la sesión inició la conexión; el llamador debe terminarla también tras un resultado vacío.
 
+**Tramo de tropas e investigación:** las altas, cancelaciones y completados reservan el mismo escritor SQLite antes de releer ciudad o cola; las altas revalidan propietario y mundo y las cancelaciones reclaman la fila antes del reembolso. Se rechazan cambios pendientes de ciudad, edificio, tropas, investigación y sus colas; una transacción WAL con snapshot obsoleto sigue fallando y corresponde al llamador reiniciar la operación completa. El trabajador de entrenamiento reserva antes de liquidar y limita el completado a las colas seleccionadas en el mismo corte, evitando completar una fila no liquidada entre consultas. Se conservan los bloqueos PostgreSQL y no se reintentan efectos posteriores al commit.
+
+Esta protección cubre los grupos de construcción, tropas e investigación entre sí y frente a lecturas de producción, no toda la economía. Mercado sigue acoplando ofertas, dos ciudades y movimientos de transporte; el trabajador de movimientos selecciona y liquida separadamente y resuelve también combate, retornos y entregas. No se ha aplicado una reserva aislada a esas rutas ni demostrado su seguridad SQLite; todavía requieren coordinar el propietario transaccional, los mismos movimientos seleccionados y sus efectos posteriores al commit, sin modificar héroes ni comunidad. Tampoco se corrigen las escrituras económicas externas enumeradas arriba.
+
 ## Reproducir
 
 ### Regresiones SQLite de construcción
@@ -70,6 +74,18 @@ rm -rf "$test_db_dir"
 ```
 
 La suite usa WAL y sesiones independientes, y omite sus casos si el motor no es SQLite. Los tests PostgreSQL de concurrencia existentes requieren una base PostgreSQL de pruebas separada; no deben apuntar a producción.
+
+Para tropas e investigación, usando también una SQLite desechable:
+
+```bash
+test_db_dir="$(mktemp -d)"
+DATABASE_URL="sqlite:///$test_db_dir/test.db" PYTHONDONTWRITEBYTECODE=1 \
+  python -m pytest -q tests/test_troop_sqlite_transactions.py \
+    tests/test_research_sqlite_transactions.py tests/test_unit_queue_sqlite_boundaries.py
+rm -rf "$test_db_dir"
+```
+
+`tests/test_unit_queue_pg_transactions.py` cubre cancelación doble y cancelación/completado mediante bloqueos PostgreSQL reales; requiere una base PostgreSQL de pruebas vacía y dedicada.
 
 ### Arnés CI aislado
 

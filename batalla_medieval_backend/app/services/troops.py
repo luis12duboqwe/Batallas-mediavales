@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 from .. import models
 from ..utils import utc_now
 from . import achievement as achievement_service
-from . import balance
+from . import balance, building
 from . import event as event_service
 from . import premium as premium_service
 from . import production, quest as quest_service, ranking, research as research_service
@@ -48,6 +48,24 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _reject_pending_economy(db: Session) -> None:
+    if db.get_bind().dialect.name == "sqlite":
+        building._reject_pending_economy(db)
+        pending = db.new.union(db.deleted).union(
+            obj for obj in db.dirty if db.is_modified(obj)
+        )
+        if any(
+            isinstance(obj, (models.Research, models.ResearchQueue, models.Troop, models.TroopQueue))
+            for obj in pending
+        ):
+            raise RuntimeError("Pending unit changes must be resolved by the caller")
+
+
+def _reserve_sqlite_writer(db: Session) -> bool:
+    _reject_pending_economy(db)
+    return building._reserve_sqlite_writer(db)
+
+
 def check_requirements(city: models.City, unit_type: str) -> None:
     definition = unit_catalog.get_unit(unit_type)
     missing = unit_catalog.first_missing_requirement(
@@ -73,13 +91,30 @@ def queue_training(
 ) -> models.TroopQueue:
     """Quote, reserve population/upkeep, pay and queue training atomically."""
 
+    _reject_pending_economy(db)
     world_lifecycle.require_world_open(db, city.world_id)
 
     if quantity <= 0:
         raise ValueError("Quantity must be positive")
     definition = unit_catalog.get_unit(unit_type)
 
+    city_id, owner_id, world_id = city.id, city.owner_id, city.world_id
     status = premium_service.get_or_create_status(db, city.owner)
+    owned_reservation = _reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        try:
+            city = db.query(models.City).filter_by(
+                id=city_id, owner_id=owner_id, world_id=world_id
+            ).populate_existing().one_or_none()
+            if city is None:
+                raise ValueError("City not found")
+            if not db.is_modified(status):
+                db.refresh(status)
+            world_lifecycle.require_world_open(db, world_id)
+        except ValueError:
+            if owned_reservation:
+                db.rollback()
+            raise
     city, production_gains = production.lock_and_recalculate_resources(db, city)
     db.expire(city, ["buildings"])
 
@@ -195,11 +230,13 @@ def _run_training_side_effects(db: Session, info: dict) -> None:
         )
 
 
-def process_troop_queues(db: Session) -> List[dict]:
+def process_troop_queues(
+    db: Session, *, now: datetime | None = None, queue_ids: list[int] | None = None
+) -> List[dict]:
     """Process each completed training queue at most once."""
 
-    now = utc_now()
-    finished_queues = (
+    now = now or utc_now()
+    query = (
         db.query(models.TroopQueue)
         .filter(
             models.TroopQueue.finish_time <= now,
@@ -214,9 +251,20 @@ def process_troop_queues(db: Session) -> List[dict]:
         .options(selectinload(models.TroopQueue.city))
         .order_by(models.TroopQueue.id.asc())
         .with_for_update(skip_locked=True)
-        .all()
     )
+    if queue_ids is not None:
+        query = query.filter(models.TroopQueue.id.in_(queue_ids))
+    if db.get_bind().dialect.name == "sqlite":
+        with db.no_autoflush:
+            if query.first() is None:
+                return []
+    owned_reservation = _reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        query = query.populate_existing()
+    finished_queues = query.all()
     if not finished_queues:
+        if owned_reservation:
+            db.rollback()
         return []
 
     internal_info: List[dict] = []
@@ -230,15 +278,17 @@ def process_troop_queues(db: Session) -> List[dict]:
             db.delete(queue_entry)
             continue
 
-        troop = (
+        troop_query = (
             db.query(models.Troop)
             .filter(
                 models.Troop.city_id == queue_entry.city_id,
                 models.Troop.unit_type == queue_entry.troop_type,
             )
             .with_for_update()
-            .one_or_none()
         )
+        if db.get_bind().dialect.name == "sqlite":
+            troop_query = troop_query.populate_existing()
+        troop = troop_query.one_or_none()
         if troop is None:
             troop = models.Troop(
                 city_id=queue_entry.city_id,
@@ -285,7 +335,7 @@ def process_troop_queues(db: Session) -> List[dict]:
 def cancel_troop_queue(db: Session, queue_id: int, user_id: int) -> bool:
     """Cancel future training and refund the canonical queue refund factor."""
 
-    queue_entry = (
+    query = (
         db.query(models.TroopQueue)
         .join(models.City)
         .filter(
@@ -293,13 +343,27 @@ def cancel_troop_queue(db: Session, queue_id: int, user_id: int) -> bool:
             models.City.owner_id == user_id,
         )
         .with_for_update()
-        .first()
     )
+    if db.get_bind().dialect.name == "sqlite":
+        with db.no_autoflush:
+            if query.first() is None:
+                return False
+    owned_reservation = _reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        query = query.populate_existing()
+    queue_entry = query.first()
     if not queue_entry:
+        if owned_reservation:
+            db.rollback()
         return False
 
     queue_city = db.query(models.City).filter(models.City.id == queue_entry.city_id).one()
-    world_lifecycle.require_world_open(db, queue_city.world_id)
+    try:
+        world_lifecycle.require_world_open(db, queue_city.world_id)
+    except ValueError:
+        if owned_reservation:
+            db.rollback()
+        raise
 
     if _as_utc(queue_entry.finish_time) <= _as_utc(utc_now()):
         db.rollback()
