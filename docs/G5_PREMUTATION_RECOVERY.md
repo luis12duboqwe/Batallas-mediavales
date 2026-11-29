@@ -79,9 +79,12 @@ que no hubo mutación.
 Cada muerte libera el lock del kernel, pero la marca durable sigue impidiendo
 una nueva preparación. Tras tomar las medidas, un intento nuevo debe fallar y
 se comparan de nuevo las identidades de la marca, el lock, manifiesto, dump y
-recibo. El runner no llama scripts de deploy/rollback legacy, no elimina la
-marca, no cambia roles/volúmenes/imágenes, no consume el dump para restaurar y
-no abre escritores.
+recibo. El runner no llama scripts de deploy/rollback legacy ni elimina/unarma
+la marca para habilitarlos. Tras verificar la evidencia, destruye los
+contenedores exactos del fixture y descarta el directorio temporal completo
+del caso; esa limpieza del laboratorio no es una operación de recuperación. No
+cambia roles/volúmenes/imágenes para reabrirlos, no consume el dump para
+restaurar y no abre escritores.
 
 ## Contrato de conciliación posterior que falta
 

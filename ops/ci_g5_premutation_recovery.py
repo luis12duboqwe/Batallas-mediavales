@@ -217,10 +217,9 @@ def _die(root: Path, stage: str) -> None:
 
 
 class _LifecyclePort:
-    def __init__(self, preparation, root: Path, stage: str):
+    def __init__(self, preparation, root: Path):
         self.preparation = preparation
         self.root = root
-        self.stage = stage
 
     def __getattr__(self, name):
         return getattr(self.preparation, name)
@@ -262,6 +261,8 @@ def _child(workspace: str, stage: str) -> int:
         root = Path(self.request.host_root).parent
         root_box["root"] = root
         root_box["operation_id"] = self.request.operation_id
+        # Capture a ready-state baseline; the supervisor independently probes
+        # every container again after the coordinator dies.
         containers = {}
         for cid in sorted(self.ids):
             row = fixture.inspect_container(cid)
@@ -349,7 +350,7 @@ def _child(workspace: str, stage: str) -> int:
         if request.operation_id != root_box["operation_id"]:
             raise StateError("fixture operation identity changed")
         return G5Lifecycle().execute(
-            request, _LifecyclePort(port, root_box["root"], stage)
+            request, _LifecyclePort(port, root_box["root"])
         )
 
     # Keep the actual fixture object untouched apart from this test-local adapter.
@@ -392,6 +393,8 @@ def _verify_case(evidence_path: Path, stage: str) -> dict:
             raise StateError("owned fixture container inventory changed")
         states = {}
         for cid, original in evidence["containers"].items():
+            if original["state"] != "running":
+                raise StateError("writer fixture was not fully running before activation")
             row = fixture.inspect_container(cid)
             labels = row.get("Config", {}).get("Labels", {})
             if (row.get("Id") != cid or row.get("Image") != original["image"]
@@ -520,6 +523,34 @@ def _verify_case(evidence_path: Path, stage: str) -> dict:
     return result
 
 
+def _terminate_child_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
+def _cleanup_owned_case(evidence_path: Path) -> None:
+    _file_identity(evidence_path)
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    project = evidence.get("project")
+    network = evidence.get("network")
+    ids = evidence.get("container_ids")
+    if (not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", project)
+            or not isinstance(network, str) or not re.fullmatch(r"[0-9a-f]{64}", network)
+            or not isinstance(ids, list) or not ids
+            or any(not isinstance(cid, str) or not re.fullmatch(r"[0-9a-f]{64}", cid)
+                   for cid in ids)):
+        raise StateError("refusing cleanup with ambiguous fixture identities")
+    from ops import ci_g5_actual_multiwriter as fixture
+    from ops.ci_g5_multiwriter_commit import _cleanup_image
+
+    fixture.cleanup(project, network, set(ids))
+    _cleanup_image(project, "bm-g5-multiwriter:" + project)
+    import shutil
+    shutil.rmtree(evidence_path.parent)
+
+
 def run_stage(workspace: str, stage: str) -> dict:
     require_hosted()
     if stage not in STAGES:
@@ -553,19 +584,18 @@ def run_stage(workspace: str, stage: str) -> dict:
         raise StateError("could not identify exactly one owned disposable fixture")
     try:
         result = _verify_case(evidence_files[0], stage)
-    finally:
+    except BaseException:
+        _terminate_child_group(child.pid)
         try:
-            os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    evidence = json.loads(evidence_files[0].read_text(encoding="utf-8"))
-    from ops import ci_g5_actual_multiwriter as fixture
-    from ops.ci_g5_multiwriter_commit import _cleanup_image
-
-    fixture.cleanup(evidence["project"], evidence["network"], set(evidence["container_ids"]))
-    _cleanup_image(evidence["project"], "bm-g5-multiwriter:" + evidence["project"])
-    import shutil
-    shutil.rmtree(evidence_files[0].parent)
+            _cleanup_owned_case(evidence_files[0])
+        except Exception as exc:
+            print(
+                f"pre-mutation fixture retained for inspection: {evidence_files[0].parent}: {exc}",
+                file=sys.stderr,
+            )
+        raise
+    _terminate_child_group(child.pid)
+    _cleanup_owned_case(evidence_files[0])
     return result
 
 
