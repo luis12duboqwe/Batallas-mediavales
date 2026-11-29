@@ -11,6 +11,7 @@ from app.database import SessionLocal, engine
 from app.services import alliance as alliance_service
 from app.services import community as community_service
 from app.services import diplomacy
+from app.services import hero as hero_service
 from app.services import world_lifecycle
 
 
@@ -1575,3 +1576,278 @@ def test_privacy_world_lock_precedes_participants_during_message_send(db_session
     assert lock_order[:2] == ["world", "users"]
     db_session.expire_all()
     assert social_privacy.interaction_blocked(db_session, sender_id, peer_id, world_id) == (operation == "block")
+
+
+@pytest.mark.parametrize("lifecycle_status", ["paused", "closed", "archived"])
+def test_hero_lazy_read_remains_available_across_world_lifecycle(
+    db_session,
+    user,
+    lifecycle_status,
+):
+    world = db_session.query(models.World).first()
+    city = models.City(
+        name=f"G7 hero lifecycle city {lifecycle_status}",
+        owner_id=user.id,
+        world_id=world.id,
+        x=61,
+        y=61,
+    )
+    db_session.add(city)
+    world.lifecycle_status = lifecycle_status
+    world.is_active = False
+    db_session.commit()
+
+    hero = hero_service.get_hero(db_session, user.id, world.id)
+    assert hero.world_id == world.id
+    assert hero.city_id == city.id
+    assert hero_service.get_hero(db_session, user.id, world.id).id == hero.id
+
+
+def test_hero_lazy_creation_without_owned_city_fails_without_partial_row(
+    db_session,
+    user,
+):
+    world = db_session.query(models.World).first()
+
+    with pytest.raises(ValueError, match="Hero requires an owned city"):
+        hero_service.get_hero(db_session, user.id, world.id)
+
+    assert (
+        db_session.query(models.Hero)
+        .filter_by(user_id=user.id, world_id=world.id)
+        .count()
+        == 0
+    )
+
+
+@pytest.mark.skipif(
+    engine.dialect.name != "postgresql",
+    reason="Hero/social lock ordering requires PostgreSQL row locks",
+)
+@pytest.mark.parametrize("writer_kind", ["private_message", "private_websocket"])
+def test_hero_lazy_creation_waits_for_world_before_social_user_locks(
+    db_session,
+    user,
+    client,
+    writer_kind,
+):
+    from sqlalchemy import event
+
+    from app.routers import message as message_router
+    from app.routers.auth import create_access_token
+    from app.services.chat_manager import chat_manager
+
+    world = db_session.query(models.World).first()
+    receiver = models.User(
+        username=f"g7_hero_social_receiver_{writer_kind}",
+        email=f"g7-hero-social-receiver-{writer_kind}@example.com",
+        hashed_password="placeholder",
+        is_verified=True,
+    )
+    db_session.add(receiver)
+    db_session.flush()
+    user.world_id = world.id
+    _joined(db_session, user, world)
+    _joined(db_session, receiver, world)
+    city = models.City(
+        name=f"G7 hero social city {writer_kind}",
+        owner_id=user.id,
+        world_id=world.id,
+        x=60,
+        y=60,
+    )
+    db_session.add(city)
+    db_session.commit()
+    assert (
+        db_session.query(models.Hero)
+        .filter_by(user_id=user.id, world_id=world.id)
+        .one_or_none()
+        is None
+    )
+
+    world_lock_held = threading.Event()
+    release_writer = threading.Event()
+    hero_started = threading.Event()
+    hero_done = threading.Event()
+    websocket_ready = threading.Event()
+    send_websocket = threading.Event()
+    backend_pids = {}
+    outcomes = []
+    errors = []
+    result_lock = threading.Lock()
+
+    def set_bounded_lock_timeout(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        sql = statement.lower()
+        if "worlds" in sql and "for update" in sql:
+            cursor.execute("SET LOCAL lock_timeout = '10s'")
+
+    def pause_after_social_world_lock(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        sql = statement.lower()
+        if "worlds" not in sql or "for update" not in sql or "lifecycle_status" not in sql:
+            return
+        backend_pids["writer"] = connection.connection.driver_connection.info.backend_pid
+        world_lock_held.set()
+        if not release_writer.wait(timeout=10):
+            raise TimeoutError("test did not release social world lock")
+
+    def create_hero():
+        session = SessionLocal()
+        try:
+            backend_pids["hero"] = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar_one()
+            hero_started.set()
+            created = hero_service.get_hero(session, user.id, world.id)
+            with result_lock:
+                outcomes.append(("hero", created.id))
+        except Exception as exc:
+            session.rollback()
+            with result_lock:
+                errors.append(exc)
+        finally:
+            session.close()
+            hero_done.set()
+
+    def send_private_message():
+        session = SessionLocal()
+        try:
+            sender = session.query(models.User).filter_by(id=user.id).one()
+            sent = message_router.send_message(
+                schemas.MessageCreate(
+                    receiver_id=receiver.id,
+                    subject="G7 hero lock ordering",
+                    content="Private message completes after hero waits for world",
+                ),
+                session,
+                sender,
+            )
+            with result_lock:
+                outcomes.append(("private_message", sent.id))
+        except Exception as exc:
+            session.rollback()
+            with result_lock:
+                errors.append(exc)
+        finally:
+            session.close()
+
+    token = create_access_token(
+        {"sub": user.username, "type": "access", "ver": user.auth_version}
+    )
+
+    def send_private_websocket():
+        try:
+            with client.websocket_connect(
+                f"/chat/private?token={token}&receiver_id={receiver.id}"
+            ) as socket:
+                websocket_ready.set()
+                if not send_websocket.wait(timeout=10):
+                    raise TimeoutError("test did not trigger private WebSocket send")
+                socket.send_json({"content": "Private WebSocket after hero lock wait"})
+                response = socket.receive_json()
+                with result_lock:
+                    outcomes.append(("private_websocket", response.get("id")))
+        except Exception as exc:
+            with result_lock:
+                errors.append(exc)
+
+    chat_manager.last_message_at.pop(user.id, None)
+    writer_thread = None
+    hero_thread = threading.Thread(target=create_hero, name="g7-hero-creator")
+    event.listen(engine, "before_cursor_execute", set_bounded_lock_timeout)
+    event.listen(engine, "after_cursor_execute", pause_after_social_world_lock)
+    try:
+        if writer_kind == "private_message":
+            writer_thread = threading.Thread(
+                target=send_private_message,
+                name="g7-private-message-writer",
+            )
+            writer_thread.start()
+        else:
+            writer_thread = threading.Thread(
+                target=send_private_websocket,
+                name="g7-private-websocket-writer",
+            )
+            writer_thread.start()
+            assert websocket_ready.wait(timeout=5), "private WebSocket did not connect"
+            send_websocket.set()
+
+        assert world_lock_held.wait(timeout=5), "social send did not lock its world"
+        hero_thread.start()
+        assert hero_started.wait(timeout=5), "hero creation did not start"
+
+        deadline = time.monotonic() + 5
+        with engine.connect() as observer:
+            while True:
+                blocked_by_writer = observer.execute(
+                    text(
+                        """
+                        SELECT wait_event_type = 'Lock'
+                            AND :writer_pid = ANY(pg_blocking_pids(pid))
+                        FROM pg_stat_activity
+                        WHERE pid = :hero_pid
+                        """
+                    ),
+                    {
+                        "hero_pid": backend_pids["hero"],
+                        "writer_pid": backend_pids["writer"],
+                    },
+                ).scalar_one_or_none()
+                if blocked_by_writer:
+                    break
+                assert not hero_done.is_set(), (
+                    "hero creation completed without waiting for the world lock"
+                )
+                assert time.monotonic() < deadline, (
+                    "PostgreSQL did not show hero creation blocked by the social writer"
+                )
+        release_writer.set()
+        if writer_kind == "private_websocket":
+            assert not errors, f"WebSocket write failed: {errors!r}"
+    finally:
+        release_writer.set()
+        send_websocket.set()
+        if writer_thread is not None:
+            writer_thread.join(timeout=15)
+        if hero_thread.ident is not None:
+            hero_thread.join(timeout=15)
+        event.remove(engine, "before_cursor_execute", set_bounded_lock_timeout)
+        event.remove(engine, "after_cursor_execute", pause_after_social_world_lock)
+
+    assert writer_thread is not None and not writer_thread.is_alive()
+    assert hero_thread.ident is not None and not hero_thread.is_alive()
+    assert errors == []
+    assert {kind for kind, _ in outcomes} == {"hero", writer_kind}
+
+    hero_row = (
+        db_session.query(models.Hero)
+        .filter_by(user_id=user.id, world_id=world.id)
+        .one()
+    )
+    assert ("hero", hero_row.id) in outcomes
+    if writer_kind == "private_message":
+        assert db_session.query(models.Message).filter_by(
+            sender_id=user.id,
+            receiver_id=receiver.id,
+            world_id=world.id,
+        ).count() == 1
+    else:
+        assert db_session.query(models.ChatMessage).filter_by(
+            user_id=user.id,
+            receiver_id=receiver.id,
+            world_id=world.id,
+            channel="private",
+        ).count() == 1
