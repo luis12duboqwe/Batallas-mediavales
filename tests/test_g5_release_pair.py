@@ -1,0 +1,171 @@
+import io
+import json
+from pathlib import Path
+import sys
+import tarfile
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ops.ci_g5_release_pair import (
+    _extract_archive,
+    _image_identity,
+    _pair_verify,
+    _pair_write,
+    _validate_inventory,
+    PREVIOUS_SHA,
+    release_pair,
+    require_committed,
+)
+from ops.g5_cutover_state import Phase, StateError
+
+
+PREVIOUS_IMAGE = "sha256:" + "a" * 64
+CANDIDATE_IMAGE = "sha256:" + "b" * 64
+PREVIOUS_ARCHIVE = "c" * 64
+CANDIDATE_ARCHIVE = "d" * 64
+PREVIOUS_SOURCE = PREVIOUS_SHA
+CANDIDATE_SOURCE = "e" * 40
+RUNTIME = "f" * 64
+
+
+def _row(number, service, *, project="pair-ci", image=PREVIOUS_IMAGE,
+         running=True, paused=False):
+    return {
+        "Id": f"{number:064x}",
+        "Image": image,
+        "Config": {"Labels": {
+            "com.docker.compose.project": project,
+            "com.docker.compose.service": service,
+        }},
+        "HostConfig": {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}},
+        "State": {
+            "Status": "running" if running else "exited",
+            "Running": running,
+            "Paused": paused,
+            "Restarting": False,
+        },
+    }
+
+
+def _four(project="pair-ci", image=PREVIOUS_IMAGE, running=True):
+    return [
+        _row(1, "backend", project=project, image=image, running=running),
+        _row(2, "backend", project=project, image=image, running=running),
+        _row(3, "worker", project=project, image=image, running=running),
+        _row(4, "worker", project=project, image=image, running=running),
+    ]
+
+
+def test_release_pair_requires_distinct_exact_git_archive_and_image_identities():
+    assert release_pair(
+        PREVIOUS_SOURCE, CANDIDATE_SOURCE, PREVIOUS_ARCHIVE, CANDIDATE_ARCHIVE,
+        PREVIOUS_IMAGE, CANDIDATE_IMAGE,
+    ) == (PREVIOUS_SOURCE, CANDIDATE_SOURCE)
+    for args in (
+        (PREVIOUS_SOURCE, PREVIOUS_SOURCE, PREVIOUS_ARCHIVE, CANDIDATE_ARCHIVE,
+         PREVIOUS_IMAGE, CANDIDATE_IMAGE),
+        (PREVIOUS_SOURCE, CANDIDATE_SOURCE, PREVIOUS_ARCHIVE, PREVIOUS_ARCHIVE,
+         PREVIOUS_IMAGE, CANDIDATE_IMAGE),
+        (PREVIOUS_SOURCE, CANDIDATE_SOURCE, PREVIOUS_ARCHIVE, CANDIDATE_ARCHIVE,
+         PREVIOUS_IMAGE, PREVIOUS_IMAGE),
+        ("previous:latest", CANDIDATE_SOURCE, PREVIOUS_ARCHIVE, CANDIDATE_ARCHIVE,
+         PREVIOUS_IMAGE, CANDIDATE_IMAGE),
+        (PREVIOUS_SOURCE, CANDIDATE_SOURCE, PREVIOUS_ARCHIVE, CANDIDATE_ARCHIVE,
+         "candidate:latest", CANDIDATE_IMAGE),
+    ):
+        with pytest.raises(StateError):
+            release_pair(*args)
+
+
+def test_2_plus_2_inventory_requires_exact_service_project_image_and_unique_ids():
+    recorded = _validate_inventory("pair-ci", PREVIOUS_IMAGE, _four(), running=True)
+    assert len(recorded["replicas"]) == 4
+    with pytest.raises(StateError, match="exactly two"):
+        _validate_inventory("pair-ci", PREVIOUS_IMAGE, _four()[:-1], running=True)
+    for altered in (
+        _four() + [_row(5, "backend")],
+        [_four()[0], _four()[0], *_four()[2:]],
+        [_four()[0], _row(2, "backend", image=CANDIDATE_IMAGE), *_four()[2:]],
+        [_four()[0], _row(2, "backend", project="other"), *_four()[1:]],
+        [_four()[0], _row(2, "backend", paused=True), *_four()[1:]],
+    ):
+        with pytest.raises(StateError):
+            _validate_inventory("pair-ci", PREVIOUS_IMAGE, altered, running=True)
+
+
+def test_candidate_inventory_is_staged_stopped_and_rejects_mixed_replica_state():
+    project = "pair-ci-candidate"
+    payload = _validate_inventory(
+        project, CANDIDATE_IMAGE, _four(project, CANDIDATE_IMAGE, running=False),
+        running=False,
+    )
+    assert len(payload["replicas"]) == 4
+    mixed = _four(project, CANDIDATE_IMAGE, running=False)
+    mixed[-1] = _row(4, "worker", project=project, image=CANDIDATE_IMAGE, running=True)
+    with pytest.raises(StateError, match="state mismatch"):
+        _validate_inventory(project, CANDIDATE_IMAGE, mixed, running=False)
+
+
+def test_image_provenance_requires_exact_revision_archive_and_runtime_hash():
+    row = {
+        "Id": CANDIDATE_IMAGE,
+        "Config": {"Labels": {
+            "org.opencontainers.image.revision": CANDIDATE_SOURCE,
+            "medievol.g5.source-sha": CANDIDATE_SOURCE,
+            "medievol.g5.archive-sha256": CANDIDATE_ARCHIVE,
+            "medievol.g5.runtime-config-sha256": RUNTIME,
+            "medievol.g5.scope": "github-ci-disposable",
+        }},
+    }
+    assert _image_identity(row, CANDIDATE_SOURCE, CANDIDATE_ARCHIVE, RUNTIME) == CANDIDATE_IMAGE
+    for label, value in (
+        ("org.opencontainers.image.revision", PREVIOUS_SOURCE),
+        ("medievol.g5.archive-sha256", PREVIOUS_ARCHIVE),
+        ("medievol.g5.runtime-config-sha256", "0" * 64),
+        ("medievol.g5.scope", "production"),
+    ):
+        changed = json.loads(json.dumps(row))
+        changed["Config"]["Labels"][label] = value
+        with pytest.raises(StateError):
+            _image_identity(changed, CANDIDATE_SOURCE, CANDIDATE_ARCHIVE, RUNTIME)
+    with pytest.raises(StateError):
+        _image_identity({"Id": "candidate:latest", "Config": row["Config"]},
+                        CANDIDATE_SOURCE, CANDIDATE_ARCHIVE, RUNTIME)
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [None, Phase.PREPARED, Phase.MIGRATING, Phase.VERIFIED_READONLY, Phase.RECOVERY_REQUIRED],
+)
+def test_candidate_activation_is_rejected_before_committed(phase):
+    with pytest.raises(StateError, match="COMMITTED"):
+        require_committed(phase)
+
+
+def test_candidate_activation_accepts_only_committed_phase():
+    assert require_committed(Phase.COMMITTED_WRITERS_ALLOWED) is None
+
+
+def test_release_pair_receipt_is_durable_canonical_and_detects_tampering(tmp_path):
+    path = tmp_path / "pair.json"
+    payload = {"candidate": CANDIDATE_IMAGE, "replicas": ["a" * 64, "b" * 64]}
+    _pair_write(path, payload)
+    assert path.stat().st_mode & 0o777 == 0o600
+    _pair_verify(path, payload)
+    path.write_text(path.read_text().replace(CANDIDATE_IMAGE, PREVIOUS_IMAGE))
+    with pytest.raises(StateError):
+        _pair_verify(path, payload)
+
+
+def test_git_archive_extraction_rejects_parent_traversal(tmp_path):
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as bundle:
+        member = tarfile.TarInfo("../outside")
+        member.size = 1
+        bundle.addfile(member, io.BytesIO(b"x"))
+    target = tmp_path / "source"
+    with pytest.raises(StateError, match="unsafe"):
+        _extract_archive(archive.getvalue(), target)
+    assert not (tmp_path / "outside").exists()

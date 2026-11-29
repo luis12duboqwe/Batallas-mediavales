@@ -1,0 +1,79 @@
+# G5 — ensayo de sustitución de releases 2+2
+
+**NO-GO para despliegue.** Este fixture está aislado para un runner GitHub
+Actions desechable y no certifica staging ni producción. No usa VPS,
+credenciales externas, puertos publicados ni datos reales. No modifica
+workflows; su integración automática queda pendiente de revisión del
+maintainer.
+
+## Identidades de releases
+
+- Release histórica exacta: `eafc5bbd5fdc9caad698db48cbb8ad80df942f0e`.
+  Su árbol debe contener `0019_privacy_active_case_uniqueness.py` y no debe
+  contener la migración `0020_wonder_funding_rules.py`.
+- Candidata: SHA completo de `HEAD`, consultado en la ejecución y distinto de
+  la release histórica. Su árbol debe contener la revisión candidata `0020`.
+- Para cada release se calcula SHA-256 de los bytes de `git archive` de
+  `batalla_medieval_backend`. La imagen se construye desde ese archivo extraído,
+  no desde el directorio de trabajo. Las dos imágenes llevan labels de SHA,
+  hash del archivo, configuración de runtime y base inmutable. Se exige un ID
+  `sha256:` diferente por imagen; los tags locales solo ayudan a construir y no
+  son identidad.
+- El recibo protegido registra ambos SHAs, hashes de archivo, IDs de imagen,
+  configuración y los cuatro IDs/configuraciones Docker por release. No guarda
+  valores de entorno ni credenciales. Se conservan por separado el recibo
+  original de G5 y el recibo 2+2.
+
+## Ejecución manual pendiente de integración
+
+Usar solo un job **GitHub-hosted** con Docker local y el historial necesario
+para resolver el SHA histórico; el fixture existente busca ese objeto exacto si
+el checkout no lo tiene. Preparar un directorio privado fuera del checkout:
+
+```sh
+install -d -m 700 "$RUNNER_TEMP/g5-release-pair"
+python -m ops.ci_g5_release_pair success "$RUNNER_TEMP/g5-release-pair"
+python -m ops.ci_g5_release_pair replace "$RUNNER_TEMP/g5-release-pair"
+```
+
+`success` exige migración real 0019→0020, comprobaciones de publicación,
+reapertura con el edge al final, HTTP autenticado, y trabajo real del worker.
+Antes del corte se ejercitan dos backends históricos y se fuerza una cola a
+ser completada mientras el worker histórico secundario es el único worker
+activo. Tras COMMITTED se autentica una escritura directa en el backend
+candidato secundario y se fuerza la cola candidata mientras el worker
+secundario candidato es el único activo. Los cuatro backends/workers por fase
+se identifican por IDs y hashes de configuración; réplicas inesperadas o
+identidades repetidas bloquean el paso.
+
+`replace` inyecta el fallo tipado solo después de comprobar escrituras HTTP y
+de worker posteriores a COMMITTED. Debe cerrar edge, LOGIN, conexiones SQL y
+las cuatro réplicas candidatas e históricas, verificar el recibo y la fase
+COMMITTED, y comprobar que las escrituras comprometidas permanecen en la base.
+No restaura el snapshot. Una excepción no clasificada conserva el fixture para
+conciliación.
+
+Pruebas unitarias focalizadas:
+
+```sh
+pytest -q -o addopts= tests/test_g5_release_pair.py
+```
+
+## Límites y estado de evidencia
+
+La barrera de migración, publicación, COMMITTED y activación se delega al
+`G5Lifecycle` existente; esta extensión añade una identidad/recibo 2+2 y no
+relaja sus recibos. Los cuatro candidatos se crean detenidos. El adaptador
+rechaza el inicio anticipado, verifica las identidades antes de habilitar SQL,
+y solo abre el edge después de verificar commit, publicación y salud. Un error
+posterior a COMMITTED vuelve a cerrar todos los escritores y no repone el
+snapshot.
+
+La implementación no ha sido ejecutada en un runner GitHub-hosted en esta
+rama. Por tanto, las pruebas unitarias no demuestran la sustitución Docker,
+el comportamiento real de Alembic ni la reclosure adversaria; la integración
+y revisión del maintainer siguen pendientes. No prueba exclusión frente a un
+administrador externo, recuperación tras crash/pérdida del runner, restore,
+RPO/RTO, ni una autorización de despliegue. No debe interpretarse como cierre
+de #174 ni mezclarse con los trabajos separados de rollback o reconstrucción
+de catálogo.
