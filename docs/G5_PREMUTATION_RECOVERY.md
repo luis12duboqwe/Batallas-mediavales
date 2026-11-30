@@ -17,7 +17,12 @@ supervisor mide el estado de cada ID inmutable, el contenedor/volumen de la
 base, la imagen, los OID de base y roles, los recibos y los datos testigo; el
 grupo restante se termina y solo se eliminan IDs e imagen con la etiqueta
 única del fixture. Si la identidad es ambigua, el espacio temporal se conserva
-para inspección.
+para inspección. Un sentinel propio mantiene vivo el líder del grupo mientras
+se señala o limpia; el runner no vuelve a señalizar un PGID después de recolectar
+ese líder. La verificación de edge comparte la sonda `wget -S` de
+`EdgeAdmission`, exige exactamente una línea HTTP y valida conjuntamente el
+estado observado y el código de salida. Los diagnósticos solo imprimen etapa,
+estado y código, nunca cuerpos ni credenciales.
 
 El ensayo requiere opt-in explícito, GitHub-hosted CI y Docker local:
 

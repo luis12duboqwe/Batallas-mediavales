@@ -70,6 +70,89 @@ def test_stage_matrix_marks_each_irreversible_boundary():
     )
 
 
+@pytest.mark.parametrize(
+    "closed,code,stdout,stderr,expected",
+    [
+        (False, 0, "  HTTP/1.1 200 OK\n", "", 200),
+        (True, 8, "", "  HTTP/1.1 503 Service Unavailable\n", 503),
+    ],
+)
+def test_http_probe_accepts_exact_status_and_exit(closed, code, stdout, stderr, expected):
+    assert drill._validate_http_observation("admission", closed, code, stdout, stderr) == expected
+
+
+@pytest.mark.parametrize(
+    "closed,code,stdout,stderr,expected_error",
+    [
+        (False, 0, "", "", "missing"),
+        (False, 0, "HTTP/1.1 200 OK\nHTTP/1.1 200 OK\n", "", "observed_statuses"),
+        (False, 8, "HTTP/1.1 200 OK\n", "", "exit"),
+        (True, 0, "", "HTTP/1.1 503 Service Unavailable\n", "exit"),
+        (True, 8, "HTTP/1.1 200 OK\n", "", "status"),
+        (True, 8, "HTTP/1.1 503 Service Unavailable\nHTTP/1.1 503 Again\n", "", "observed_statuses"),
+    ],
+)
+def test_http_probe_rejects_missing_ambiguous_or_wrong_boundary(
+    closed, code, stdout, stderr, expected_error
+):
+    with pytest.raises(StateError, match=expected_error):
+        drill._validate_http_observation("activation" if not closed else "stop",
+                                         closed, code, stdout, stderr)
+
+
+class _FakeLeader:
+    pid = 12345
+
+    def __init__(self, returncode=None):
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+
+def test_process_group_never_signals_after_leader_exits(monkeypatch):
+    called = []
+    monkeypatch.setattr(drill.os, "killpg", lambda *args: called.append(args))
+    group = drill._OwnedProcessGroup(_FakeLeader(returncode=0), _FakeLeader.pid)
+    with pytest.raises(StateError, match="sentinel has exited"):
+        group.signal(drill.signal.SIGTERM)
+    assert called == []
+
+
+def test_process_group_rejects_reused_or_changed_group_identity(monkeypatch):
+    called = []
+    monkeypatch.setattr(drill.os, "getpgid", lambda _pid: _FakeLeader.pid + 1)
+    monkeypatch.setattr(drill.os, "killpg", lambda *args: called.append(args))
+    group = drill._OwnedProcessGroup(_FakeLeader(), _FakeLeader.pid)
+    with pytest.raises(StateError, match="identity changed"):
+        group.signal(drill.signal.SIGTERM)
+    assert called == []
+
+
+def test_process_group_signals_only_while_owned_leader_is_live(monkeypatch):
+    called = []
+    monkeypatch.setattr(drill.os, "getpgid", lambda _pid: _FakeLeader.pid)
+    monkeypatch.setattr(drill.os, "killpg", lambda *args: called.append(args))
+    group = drill._OwnedProcessGroup(_FakeLeader(), _FakeLeader.pid)
+    group.signal(drill.signal.SIGTERM)
+    assert called == [(_FakeLeader.pid, drill.signal.SIGTERM)]
+
+
+def test_owned_sentinel_stays_alive_after_coordinator_exit(monkeypatch, tmp_path):
+    for key in ("CI", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "G5_PREMUTATION_RECOVERY_LIVE"):
+        monkeypatch.delenv(key, raising=False)
+    group = drill._OwnedProcessGroup.start(tmp_path.resolve(), "activation")
+    try:
+        result = group.wait_result(timeout=20)
+        assert result["returncode"] != -drill.signal.SIGKILL
+        assert group.sentinel.poll() is None
+        group.signal(drill.signal.SIGTERM)
+        assert group.sentinel.poll() is None
+    finally:
+        group.close()
+    assert group.sentinel.poll() == 0
+
+
 def test_missing_manifest_is_unresolved_not_no_mutation(tmp_path):
     host, _state, backup = _roots(tmp_path)
     report = drill.inspect_preparation(str(host), str(backup), "unit-operation")

@@ -11,12 +11,14 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import stat
 import subprocess
 import sys
 
 from ops.g5_activation_fence import DEPLOY_LOCK, MARKER
+from ops.g5_edge_admission import _STATUS as EDGE_STATUS
 from ops.g5_cutover_lifecycle import G5Lifecycle
 from ops.g5_cutover_prepare import G5Preparation
 from ops.g5_cutover_state import CutoverStore, MANIFEST, Phase, StateError
@@ -33,7 +35,6 @@ STAGES = (
     "before-migrating",
 )
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-_STATUS = re.compile(r"HTTP/1\.[01] ([0-9]{3})")
 
 
 def require_hosted() -> None:
@@ -216,6 +217,91 @@ def _die(root: Path, stage: str) -> None:
     raise AssertionError("SIGKILL unexpectedly returned")
 
 
+class _OwnedProcessGroup:
+    """Keep an owned group leader alive whenever signaling its process group."""
+
+    def __init__(self, sentinel: subprocess.Popen, pgid: int):
+        self.sentinel = sentinel
+        self.pgid = pgid
+
+    @classmethod
+    def start(cls, workspace: Path, stage: str):
+        sentinel = subprocess.Popen(
+            [
+                sys.executable, "-m", "ops.ci_g5_premutation_recovery",
+                "--sentinel", str(workspace), stage,
+            ],
+            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, start_new_session=True,
+        )
+        group = cls(sentinel, sentinel.pid)
+        group._require_live_leader()
+        return group
+
+    def _require_live_leader(self) -> None:
+        if self.sentinel.poll() is not None:
+            raise StateError("owned process-group sentinel has exited")
+        try:
+            actual = os.getpgid(self.sentinel.pid)
+        except ProcessLookupError as exc:
+            raise StateError("owned process-group sentinel disappeared") from exc
+        if actual != self.pgid:
+            raise StateError("owned process-group identity changed")
+
+    def signal(self, signum: int) -> None:
+        self._require_live_leader()
+        os.killpg(self.pgid, signum)
+
+    def wait_result(self, timeout: float) -> dict:
+        self._require_live_leader()
+        if self.sentinel.stdout is None:
+            raise StateError("owned process-group sentinel has no result pipe")
+        ready, _, _ = select.select([self.sentinel.stdout], [], [], timeout)
+        if not ready:
+            raise subprocess.TimeoutExpired("premutation sentinel", timeout)
+        line = self.sentinel.stdout.readline()
+        try:
+            result = json.loads(line)
+        except (ValueError, TypeError):
+            raise StateError("owned process-group sentinel returned invalid result") from None
+        if (not isinstance(result, dict) or set(result) != {"returncode"}
+                or type(result["returncode"]) is not int):
+            raise StateError("owned process-group sentinel returned invalid result")
+        return result
+
+    def close(self) -> None:
+        if self.sentinel.poll() is not None:
+            return
+        self._require_live_leader()
+        if self.sentinel.stdin is None:
+            raise StateError("owned process-group sentinel has no control pipe")
+        self.sentinel.stdin.write("stop\n")
+        self.sentinel.stdin.flush()
+        self.sentinel.stdin.close()
+        try:
+            self.sentinel.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.signal(signal.SIGKILL)
+            self.sentinel.wait(timeout=10)
+
+
+def _sentinel(workspace: str, stage: str) -> int:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen(
+        [
+            sys.executable, "-m", "ops.ci_g5_premutation_recovery",
+            "--child", workspace, stage,
+        ],
+        cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    print(json.dumps({"returncode": child.wait()}), flush=True)
+    for line in sys.stdin:
+        if line == "stop\n":
+            return 0
+    return 0
+
+
 class _LifecyclePort:
     def __init__(self, preparation, root: Path):
         self.preparation = preparation
@@ -359,15 +445,30 @@ def _child(workspace: str, stage: str) -> int:
     raise StateError("fault injection did not terminate the child")
 
 
-def _probe_admission(fixture, nginx_id: str, closed: bool) -> None:
-    code, _out, error = fixture.probe([
+def _validate_http_observation(stage: str, closed: bool, code: int, stdout: str, stderr: str) -> int:
+    if stage not in STAGES or type(code) is not int:
+        raise StateError("invalid edge probe result")
+    statuses = EDGE_STATUS.findall(stdout + "\n" + stderr)
+    expected = "503" if closed else "200"
+    expected_exit = code != 0 if closed else code == 0
+    print(
+        f"edge-probe stage={stage} expected={expected} "
+        f"observed={','.join(statuses) if statuses else 'missing'} exit={code}"
+    )
+    if statuses != [expected] or not expected_exit:
+        raise StateError(
+            f"edge admission mismatch stage={stage} expected_status={expected} "
+            f"observed_statuses={','.join(statuses) if statuses else 'missing'} exit={code}"
+        )
+    return int(statuses[0])
+
+
+def _probe_admission(fixture, nginx_id: str, stage: str, closed: bool) -> int:
+    code, stdout, stderr = fixture.probe([
         "exec", nginx_id, "wget", "-S", "-O", "/dev/null", "-T", "3",
         "http://127.0.0.1/api/health",
     ])
-    statuses = _STATUS.findall(error)
-    expected = "503" if closed else "200"
-    if statuses != [expected] or (closed and code == 0) or (not closed and code != 0):
-        raise StateError("measured edge admission differs from the fault boundary")
+    return _validate_http_observation(stage, closed, code, stdout, stderr)
 
 
 def _verify_case(evidence_path: Path, stage: str) -> dict:
@@ -433,7 +534,7 @@ def _verify_case(evidence_path: Path, stage: str) -> dict:
             cid for cid, item in evidence["containers"].items()
             if item["service"] == "nginx"
         )
-        _probe_admission(fixture, nginx_id, closed)
+        _probe_admission(fixture, nginx_id, stage, closed)
 
         admin = fixture.Admin(evidence["database_container"])
         roles = evidence["roles"]
@@ -523,13 +624,6 @@ def _verify_case(evidence_path: Path, stage: str) -> dict:
     return result
 
 
-def _terminate_child_group(pgid: int) -> None:
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-
-
 def _cleanup_owned_case(evidence_path: Path) -> None:
     _file_identity(evidence_path)
     evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
@@ -563,40 +657,45 @@ def run_stage(workspace: str, stage: str) -> dict:
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
             or stat.S_IMODE(info.st_mode) != 0o700):
         raise StateError("workspace must be caller-owned mode 0700")
-    child = subprocess.Popen(
-        [sys.executable, "-m", "ops.ci_g5_premutation_recovery", "--child", str(base), stage],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        start_new_session=True,
-    )
+    group = _OwnedProcessGroup.start(base, stage)
     try:
-        _stdout, stderr = child.communicate(timeout=2400)
-    except subprocess.TimeoutExpired:
-        os.killpg(child.pid, signal.SIGTERM)
-        child.communicate(timeout=30)
-        raise StateError("fault fixture timed out; inspect the retained disposable workspace") from None
-    if child.returncode != -signal.SIGKILL:
-        raise StateError(
-            f"fault fixture did not SIGKILL at {stage}; exit={child.returncode}; "
-            f"stderr={stderr[-2000:]}"
-        )
-    evidence_files = list(base.glob("g5-multiwriter-*/recovery-evidence.json"))
-    if len(evidence_files) != 1:
-        raise StateError("could not identify exactly one owned disposable fixture")
-    try:
-        result = _verify_case(evidence_files[0], stage)
-    except BaseException:
-        _terminate_child_group(child.pid)
         try:
-            _cleanup_owned_case(evidence_files[0])
-        except Exception as exc:
-            print(
-                f"pre-mutation fixture retained for inspection: {evidence_files[0].parent}: {exc}",
-                file=sys.stderr,
+            child_result = group.wait_result(timeout=2400)
+        except subprocess.TimeoutExpired:
+            group.signal(signal.SIGTERM)
+            try:
+                group.wait_result(timeout=30)
+            except subprocess.TimeoutExpired:
+                group.signal(signal.SIGKILL)
+                group.sentinel.wait(timeout=30)
+            raise StateError(
+                "fault fixture timed out; inspect the retained disposable workspace"
+            ) from None
+        if child_result["returncode"] != -signal.SIGKILL:
+            raise StateError(
+                f"fault fixture did not SIGKILL at {stage}; "
+                f"exit={child_result['returncode']}"
             )
-        raise
-    _terminate_child_group(child.pid)
-    _cleanup_owned_case(evidence_files[0])
-    return result
+        group.signal(signal.SIGTERM)
+        evidence_files = list(base.glob("g5-multiwriter-*/recovery-evidence.json"))
+        if len(evidence_files) != 1:
+            raise StateError("could not identify exactly one owned disposable fixture")
+        try:
+            result = _verify_case(evidence_files[0], stage)
+        except BaseException:
+            try:
+                _cleanup_owned_case(evidence_files[0])
+            except Exception as exc:
+                print(
+                    f"pre-mutation fixture retained for inspection: "
+                    f"{evidence_files[0].parent}: {exc}",
+                    file=sys.stderr,
+                )
+            raise
+        _cleanup_owned_case(evidence_files[0])
+        return result
+    finally:
+        group.close()
 
 
 def run(workspace: str) -> list[dict]:
@@ -606,6 +705,8 @@ def run(workspace: str) -> list[dict]:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if len(argv) == 3 and argv[0] == "--sentinel":
+        return _sentinel(argv[1], argv[2])
     if len(argv) == 3 and argv[0] == "--child":
         return _child(argv[1], argv[2])
     if len(argv) != 1:
