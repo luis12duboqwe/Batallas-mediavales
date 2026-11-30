@@ -54,16 +54,16 @@ def _settle_cities(
 
 
 def _settle_due_training_economy(
-    db: Session,
-) -> list[tuple[int, dict[str, float]]]:
+    db: Session, *, now=None,
+) -> tuple[list[tuple[int, dict[str, float]]], list[int]]:
     """Settle upkeep before due queues become permanent troops.
 
     Cancellation already locks troop queue then city, so the worker follows the
     same order to avoid a queue↔city lock inversion under PostgreSQL.
     """
 
-    now = utc_now()
-    due_queues = (
+    now = now or utc_now()
+    query = (
         db.query(models.TroopQueue)
         .filter(
             models.TroopQueue.finish_time <= now,
@@ -77,9 +77,20 @@ def _settle_due_training_economy(
         )
         .order_by(models.TroopQueue.id.asc())
         .with_for_update(skip_locked=True)
-        .all()
     )
-    return _settle_cities(db, {queue.city_id for queue in due_queues})
+    if db.get_bind().dialect.name == "sqlite":
+        with db.no_autoflush:
+            if query.first() is None:
+                return [], []
+    owned_reservation = troops._reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        query = query.populate_existing()
+    due_queues = query.all()
+    if not due_queues and owned_reservation:
+        db.rollback()
+    return _settle_cities(db, {queue.city_id for queue in due_queues}), [
+        queue.id for queue in due_queues
+    ]
 
 
 def _settle_due_movement_economy(
@@ -134,8 +145,9 @@ def process_all_queues(db: Session) -> dict:
 
     # Training completion changes when upkeep starts. Settle the city's clock
     # while the troops are still only a reservation, then complete atomically.
-    training_settlements = _settle_due_training_economy(db)
-    finished_troops = troops.process_troop_queues(db)
+    training_now = utc_now()
+    training_settlements, training_queue_ids = _settle_due_training_economy(db, now=training_now)
+    finished_troops = troops.process_troop_queues(db, now=training_now, queue_ids=training_queue_ids)
     _record_settled_resource_gains(db, training_settlements)
 
     # Combat/spy losses and reinforcement arrival can change troop counts or

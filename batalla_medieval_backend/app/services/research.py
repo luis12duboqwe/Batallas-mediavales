@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from .. import models
 from ..utils import utc_now
-from . import balance, production, unit_catalog, world_lifecycle
+from . import balance, building, production, unit_catalog, world_lifecycle
 
 logger = logging.getLogger(__name__)
 REFUND_FACTOR = balance.QUEUE_REFUND_FACTOR
@@ -17,6 +17,24 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _reject_pending_economy(db: Session) -> None:
+    if db.get_bind().dialect.name == "sqlite":
+        building._reject_pending_economy(db)
+        pending = db.new.union(db.deleted).union(
+            obj for obj in db.dirty if db.is_modified(obj)
+        )
+        if any(
+            isinstance(obj, (models.Research, models.ResearchQueue, models.Troop, models.TroopQueue))
+            for obj in pending
+        ):
+            raise RuntimeError("Pending unit changes must be resolved by the caller")
+
+
+def _reserve_sqlite_writer(db: Session) -> bool:
+    _reject_pending_economy(db)
+    return building._reserve_sqlite_writer(db)
 
 
 def get_researched_techs(db: Session, city_id: int):
@@ -57,11 +75,27 @@ def queue_research(
 ) -> models.ResearchQueue:
     """Charge and queue one technology without unlocking it early."""
 
+    _reject_pending_economy(db)
     world_lifecycle.require_world_open(db, city.world_id)
 
     definition = unit_catalog.get_unit(tech_name)
     if not definition["researchable"]:
         raise ValueError("Technology is already available by default")
+
+    city_id, owner_id, world_id = city.id, city.owner_id, city.world_id
+    owned_reservation = _reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        try:
+            city = db.query(models.City).filter_by(
+                id=city_id, owner_id=owner_id, world_id=world_id
+            ).populate_existing().one_or_none()
+            if city is None:
+                raise ValueError("City not found")
+            world_lifecycle.require_world_open(db, world_id)
+        except ValueError:
+            if owned_reservation:
+                db.rollback()
+            raise
 
     city, production_gains = production.lock_and_recalculate_resources(db, city)
     db.expire(city, ["buildings"])
@@ -129,7 +163,7 @@ def process_research_queues(db: Session) -> list[dict]:
     """Complete each due research queue at most once."""
 
     now = utc_now()
-    due = (
+    query = (
         db.query(models.ResearchQueue)
         .filter(
             models.ResearchQueue.finish_time <= now,
@@ -143,19 +177,30 @@ def process_research_queues(db: Session) -> list[dict]:
         )
         .order_by(models.ResearchQueue.id.asc())
         .with_for_update(skip_locked=True)
-        .all()
     )
+    if db.get_bind().dialect.name == "sqlite":
+        with db.no_autoflush:
+            if query.first() is None:
+                return []
+    owned_reservation = _reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        query = query.populate_existing()
+    due = query.all()
     if not due:
+        if owned_reservation:
+            db.rollback()
         return []
 
     completed: list[dict] = []
     for queue_entry in due:
-        city = (
+        city_query = (
             db.query(models.City)
             .filter(models.City.id == queue_entry.city_id)
             .with_for_update()
-            .one_or_none()
         )
+        if db.get_bind().dialect.name == "sqlite":
+            city_query = city_query.populate_existing()
+        city = city_query.one_or_none()
         if city is None:
             db.delete(queue_entry)
             continue
@@ -204,7 +249,7 @@ def process_research_queues(db: Session) -> list[dict]:
 def cancel_research_queue(db: Session, queue_id: int, user_id: int) -> bool:
     """Cancel future research and refund 80% of the exact recorded cost."""
 
-    queue_entry = (
+    query = (
         db.query(models.ResearchQueue)
         .join(models.City)
         .filter(
@@ -212,13 +257,27 @@ def cancel_research_queue(db: Session, queue_id: int, user_id: int) -> bool:
             models.City.owner_id == user_id,
         )
         .with_for_update()
-        .one_or_none()
     )
+    if db.get_bind().dialect.name == "sqlite":
+        with db.no_autoflush:
+            if query.first() is None:
+                return False
+    owned_reservation = _reserve_sqlite_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        query = query.populate_existing()
+    queue_entry = query.one_or_none()
     if queue_entry is None:
+        if owned_reservation:
+            db.rollback()
         return False
 
     queue_city = db.query(models.City).filter(models.City.id == queue_entry.city_id).one()
-    world_lifecycle.require_world_open(db, queue_city.world_id)
+    try:
+        world_lifecycle.require_world_open(db, queue_city.world_id)
+    except ValueError:
+        if owned_reservation:
+            db.rollback()
+        raise
 
     if _as_utc(queue_entry.finish_time) <= _as_utc(utc_now()):
         db.rollback()
