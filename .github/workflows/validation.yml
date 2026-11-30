@@ -504,7 +504,9 @@ jobs:
           for scenario in success replace; do
             python3 -m ops.ci_g5_release_pair "$scenario" "$workspace"
           done
-          rmdir "$workspace"
+          # The fixture exports sanitized JSONL evidence; preserve it for this runner.
+          find "$workspace" -maxdepth 1 -type f -name 'g5-release-transition-*.jsonl' -print
+          test "$(find "$workspace" -maxdepth 1 -type f -name 'g5-release-transition-*.jsonl' | wc -l)" -eq 2
 
   images:
     name: Container images

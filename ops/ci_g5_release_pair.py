@@ -57,6 +57,20 @@ def require_committed(phase):
         raise StateError("candidate runtime or edge requires durable COMMITTED state")
 
 
+def _secondary_backend_id(members, primary):
+    ids = [cid for cid, service in members.items() if service == "backend" and cid != primary]
+    if (members.get(primary) != "backend" or len(ids) != 1
+            or not _CONTAINER_ID.fullmatch(ids[0])):
+        raise StateError("secondary backend identity is ambiguous")
+    return ids[0]
+
+
+def _require_retained_writes(previously_verified, probe):
+    if previously_verified and probe() is not True:
+        raise StateError("confirmed candidate writes were lost during reclosure")
+    return previously_verified
+
+
 def _validate_inventory(project, image_id, rows, *, running):
     if (not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", project)
             or not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id)
@@ -424,10 +438,8 @@ class PairTransitionPort(transition.TransitionPort):
         ))
         transition._app_call(
             self.images["previous"], self.project,
-            transition._container_ip(self.previous_pair[next(
-                cid for cid, service in self.previous_pair.items() if service == "backend"
-                and cid != self.previous
-            )], self.project),
+            transition._container_ip(_secondary_backend_id(self.previous_pair, self.previous),
+                                     self.project),
             "join", {"world": world_id, "token": player["token"]},
         )
         user_id = player["user"]
@@ -835,8 +847,8 @@ class PairTransitionPort(transition.TransitionPort):
                         raise StateError("release pair publication identity changed")
                     self._require_previous_pair()
                     self._require_candidate_pair()
-                    self._postcommit_write_proof = (
-                        self._postcommit_write_proof or self._candidate_writes_persisted()
+                    self._postcommit_write_proof = _require_retained_writes(
+                        self._postcommit_write_proof, self._candidate_writes_persisted
                     )
             except BaseException:
                 failures.append(True)

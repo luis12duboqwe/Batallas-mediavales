@@ -189,3 +189,26 @@ def test_hosted_release_pair_success():
 @pytest.mark.skipif(not _HOSTED_FIXTURE, reason="requires an explicitly provisioned hosted Docker fixture")
 def test_hosted_release_pair_postcommit_failure_recloses_writers():
     run_case("replace", os.environ["G5_RELEASE_PAIR_WORKSPACE"])
+
+
+def test_secondary_backend_is_container_identity_not_service_name():
+    from ops.ci_g5_release_pair import _secondary_backend_id
+    primary, secondary, worker = "a"*64, "b"*64, "c"*64
+    assert _secondary_backend_id({primary:"backend", secondary:"backend", worker:"worker"}, primary) == secondary
+    with pytest.raises(StateError, match="ambiguous"):
+        _secondary_backend_id({primary:"backend", worker:"worker"}, primary)
+
+
+@pytest.mark.parametrize("persisted", [True, False])
+def test_reclosure_rechecks_confirmed_writes(persisted):
+    from ops.ci_g5_release_pair import _require_retained_writes
+    calls = []
+    def probe():
+        calls.append(True)
+        return persisted
+    if persisted:
+        assert _require_retained_writes(True, probe) is True
+    else:
+        with pytest.raises(StateError, match="lost during reclosure"):
+            _require_retained_writes(True, probe)
+    assert calls == [True]
