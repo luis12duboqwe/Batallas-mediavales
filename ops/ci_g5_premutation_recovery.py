@@ -335,6 +335,9 @@ class _LifecyclePort:
 
 def _child(workspace: str, stage: str) -> int:
     require_hosted()
+    # The sentinel ignores SIGTERM to retain group ownership, but the
+    # coordinator and its descendants must be terminable on timeout.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     if stage not in STAGES:
         raise StateError("unknown fault stage")
     from ops import ci_g5_actual_multiwriter as fixture

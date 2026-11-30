@@ -127,3 +127,7 @@ Hasta que se diseñe, revise e implemente esa máquina y su gate por separado,
 el resultado correcto es **lockout y revisión manual**, sin deploy legacy,
 rollback, restauración de snapshot ni reapertura. Este archivo y sus tests no
 implementan ni otorgan dicha transición.
+
+## Revisión del supervisor
+
+Copilot reportó 97 tests unitarios aprobados y un live omitido en dca1071. El mantenedor conserva el sentinel y restablece SIGTERM por defecto en el coordinador hijo para no heredar SIG_IGN. La validación alojada requiere nuevo HEAD; el run previo action_required no acredita la matriz.
