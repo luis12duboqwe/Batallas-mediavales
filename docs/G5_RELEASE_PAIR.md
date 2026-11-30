@@ -82,3 +82,7 @@ administrador externo, recuperación tras crash/pérdida del runner, restore,
 RPO/RTO, ni una autorización de despliegue. No debe interpretarse como cierre
 de #174 ni mezclarse con los trabajos separados de rollback o reconstrucción
 de catálogo.
+
+## Corrección de preparación del archive
+
+El CI 46536392138 falló antes de construir la imagen: mkdtemp ya crea el directorio raíz. Ahora se extrae en un hijo inexistente privado, manteniendo el rechazo de rutas inseguras. Regresión verifica el contexto y Dockerfile fijado antes de invocar Docker. CI pendiente.

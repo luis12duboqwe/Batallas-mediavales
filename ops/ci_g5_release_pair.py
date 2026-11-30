@@ -176,8 +176,9 @@ def _build_archive_image(repo, sha, tag, _worktree_context, base_reference):
     runtime_sha = hashlib.sha256(runtime).hexdigest()
     root = Path(tempfile.mkdtemp(prefix="g5-release-archive-"))
     try:
-        _extract_archive(archive, root)
-        context = root / "batalla_medieval_backend"
+        extracted = root / "source"
+        _extract_archive(archive, extracted)
+        context = extracted / "batalla_medieval_backend"
         dockerfile = context / "Dockerfile"
         expected = _git(repo, "show", f"{sha}:batalla_medieval_backend/Dockerfile")
         original = dockerfile.read_bytes()

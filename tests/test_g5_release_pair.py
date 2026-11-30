@@ -212,3 +212,29 @@ def test_reclosure_rechecks_confirmed_writes(persisted):
         with pytest.raises(StateError, match="lost during reclosure"):
             _require_retained_writes(True, probe)
     assert calls == [True]
+
+
+def test_archive_builder_extracts_into_new_private_child_before_docker(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from ops import ci_g5_release_pair as pair
+    dockerfile = b"FROM python:3.11-slim\n"
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as bundle:
+        member = tarfile.TarInfo("batalla_medieval_backend/Dockerfile")
+        member.size = len(dockerfile)
+        bundle.addfile(member, io.BytesIO(dockerfile))
+    monkeypatch.setattr(pair, "_git",
+                        lambda repo, verb, *args, **kwargs: archive.getvalue() if verb == "archive" else dockerfile)
+    seen = []
+    def docker(command, **kwargs):
+        context = Path(command[-1])
+        assert context.parent.name == "source"
+        assert context.parent.stat().st_mode & 0o777 == 0o700
+        assert context.joinpath("Dockerfile").read_bytes() == b"FROM python@sha256:" + b"a"*64 + b"\n"
+        seen.append(context)
+        return SimpleNamespace(returncode=1)
+    monkeypatch.setattr(pair.subprocess, "run", docker)
+    with pytest.raises(StateError, match="immutable archive image build failed"):
+        pair._build_archive_image(None, PREVIOUS_SOURCE, "fixture", None, "python@sha256:"+"a"*64)
+    assert len(seen) == 1 and not seen[0].exists()
