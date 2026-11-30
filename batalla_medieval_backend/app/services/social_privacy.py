@@ -23,6 +23,29 @@ def _require_world_member(db: Session, user_id: int, world_id: int) -> None:
         )
 
 
+def _lock_privacy_scope(db: Session, blocker_id: int, blocked_id: int,
+                        world_id: int) -> tuple[bool, set[int]]:
+    # Privacy must remain available outside an open world. Lock the world
+    # before users to match messaging and avoid FK key-share lock inversion.
+    world = (
+        db.query(models.World.id)
+        .filter(models.World.id == world_id)
+        .with_for_update()
+        .one_or_none()
+    )
+    if world is None:
+        return False, set()
+    participants = (
+        db.query(models.User.id)
+        .filter(models.User.id.in_(sorted({blocker_id, blocked_id})))
+        .order_by(models.User.id.asc())
+        .with_for_update(key_share=True)
+        .execution_options(compiled_cache=None)
+        .all()
+    )
+    return True, {row[0] for row in participants}
+
+
 def interaction_blocked(
     db: Session,
     user_a_id: int,
@@ -66,8 +89,14 @@ def block_user(
         )
 
     try:
-        # Serialize a user's privacy writes and verify durable world membership.
-        db.query(models.User).filter(models.User.id == blocker_id).with_for_update().one()
+        world_exists, participants = _lock_privacy_scope(
+            db, blocker_id, blocked_id, world_id,
+        )
+        if not world_exists or participants != {blocker_id, blocked_id}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Player is not a member of this world",
+            )
         _require_world_member(db, blocker_id, world_id)
         _require_world_member(db, blocked_id, world_id)
 
@@ -106,7 +135,10 @@ def unblock_user(
     world_id: int,
 ) -> None:
     try:
-        db.query(models.User).filter(models.User.id == blocker_id).with_for_update().one()
+        world_exists, _ = _lock_privacy_scope(db, blocker_id, blocked_id, world_id)
+        if not world_exists:
+            db.commit()
+            return
         row = (
             db.query(models.UserBlock)
             .filter(

@@ -39,10 +39,42 @@ def get_hero(db: Session, user_id: int, world_id: int | None = None) -> models.H
     """Return/create exactly one hero for a user inside one world."""
 
     resolved_world_id = _resolve_world_id(db, user_id, world_id)
-    # PostgreSQL serializes first creation through the user row. SQLite ignores
-    # FOR UPDATE, so the unique constraint plus the IntegrityError replay below
-    # is also required for parallel UI GETs such as /hero and /hero/items.
-    db.query(models.User).filter(models.User.id == user_id).with_for_update().one()
+    hero = (
+        db.query(models.Hero)
+        .filter(
+            models.Hero.user_id == user_id,
+            models.Hero.world_id == resolved_world_id,
+        )
+        .one_or_none()
+    )
+    if hero:
+        return hero
+
+    # Keep the lifecycle lock first when a read has to lazily create a hero.
+    # Do not gate on lifecycle status: existing reads and first-time reads in a
+    # paused or closed world retain their prior behavior.
+    world = (
+        db.query(models.World)
+        .filter(models.World.id == resolved_world_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if world is None:
+        db.rollback()
+        raise ValueError("Hero requires an owned city in this world")
+
+    # NO KEY UPDATE serializes with account changes while remaining compatible
+    # with foreign-key KEY SHARE locks from audit and social writes. SQLite
+    # ignores row locks, so the unique constraint and IntegrityError replay
+    # remain necessary.
+    (
+        db.query(models.User)
+        .filter(models.User.id == user_id)
+        .with_for_update(key_share=True)
+        .execution_options(compiled_cache=None)
+        .one()
+    )
     hero = (
         db.query(models.Hero)
         .filter(
