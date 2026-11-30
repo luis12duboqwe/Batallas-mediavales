@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Read-only PG15 session diagnostics using a disposable Docker fixture."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from uuid import uuid4
+
+
+DATABASE = "game_migration_ci"
+APPLICATION_ROLE = "game_app"
+MAINTENANCE_ROLE = "postgres"
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+SAFE_ROLE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]{0,62}\Z")
+STATES = {
+    "active", "idle", "idle in transaction", "idle in transaction (aborted)",
+    "fastpath function call", "disabled",
+}
+BACKEND_TYPES = {
+    "client backend", "autovacuum launcher", "autovacuum worker",
+    "background writer", "checkpointer",
+    "io worker", "logical replication launcher", "parallel worker",
+    "startup", "wal sender", "walreceiver", "walwriter",
+}
+
+
+class DiagnosticError(RuntimeError):
+    """Diagnostic evidence is missing, malformed, or from the wrong target."""
+
+
+@dataclass(frozen=True)
+class Session:
+    pid: int
+    role: str | None
+    backend_type: str
+    state: str
+    application_name: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    database: str
+    maintenance_database: str
+    maintenance_role: str
+    server_version_num: int
+    connection_limit: int
+    application_can_login: bool
+    prepared_transactions: int
+    sessions: tuple[Session, ...]
+
+
+@dataclass(frozen=True)
+class ExecutorPin:
+    pid: int
+    database: str
+    role: str
+    application_name: str
+
+
+def _identifier(value: str) -> str:
+    if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+        raise DiagnosticError("unsafe diagnostic identity")
+    return '"' + value + '"'
+
+
+def _count(value, name: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise DiagnosticError(f"invalid diagnostic {name}")
+    return value
+
+
+def parse_snapshot(payload: str, expected_database: str = DATABASE) -> Snapshot:
+    """Parse a single sanitized pg_stat_activity/catalog snapshot."""
+    _identifier(expected_database)
+    try:
+        data = json.loads(payload)
+    except (TypeError, json.JSONDecodeError):
+        raise DiagnosticError("diagnostic snapshot is not valid JSON") from None
+    keys = {
+        "database", "maintenance_database", "maintenance_role", "server_version_num",
+        "connection_limit", "application_can_login", "prepared_transactions", "sessions",
+    }
+    if not isinstance(data, dict) or set(data) != keys:
+        raise DiagnosticError("diagnostic snapshot fields are incomplete or unexpected")
+    if data["database"] != expected_database or data["maintenance_database"] != "postgres":
+        raise DiagnosticError("diagnostic database identity changed")
+    if data["maintenance_role"] != MAINTENANCE_ROLE:
+        raise DiagnosticError("diagnostic maintenance role changed")
+    version = _count(data["server_version_num"], "server version")
+    if not 150000 <= version < 160000:
+        raise DiagnosticError("diagnostic server is not PostgreSQL 15")
+    limit = _count(data["connection_limit"], "connection limit", minimum=-1)
+    if type(data["application_can_login"]) is not bool:
+        raise DiagnosticError("diagnostic application role state is invalid")
+    prepared = _count(data["prepared_transactions"], "prepared transaction count")
+    if not isinstance(data["sessions"], list):
+        raise DiagnosticError("diagnostic sessions are invalid")
+    sessions = []
+    seen_pids = set()
+    for row in data["sessions"]:
+        if not isinstance(row, dict) or set(row) != {
+            "pid", "role", "backend_type", "state", "application_name",
+        }:
+            raise DiagnosticError("diagnostic session fields are incomplete")
+        pid = _count(row["pid"], "session pid", minimum=1)
+        if pid in seen_pids:
+            raise DiagnosticError("duplicate diagnostic session pid")
+        seen_pids.add(pid)
+        role = row["role"]
+        if role is not None and (not isinstance(role, str) or len(role) > 63):
+            raise DiagnosticError("diagnostic session role is invalid")
+        backend_type = row["backend_type"]
+        state = row["state"]
+        app_name = row["application_name"]
+        if not isinstance(backend_type, str) or len(backend_type) > 64:
+            raise DiagnosticError("diagnostic backend type is invalid")
+        if state is not None and (not isinstance(state, str) or len(state) > 64):
+            raise DiagnosticError("diagnostic session state is invalid")
+        if not isinstance(app_name, str) or len(app_name) > 128:
+            raise DiagnosticError("diagnostic application name is invalid")
+        sessions.append(Session(
+            pid=pid,
+            role=role,
+            backend_type=backend_type,
+            state=state or "unknown",
+            application_name=app_name,
+        ))
+    return Snapshot(
+        database=expected_database,
+        maintenance_database="postgres",
+        maintenance_role=MAINTENANCE_ROLE,
+        server_version_num=version,
+        connection_limit=limit,
+        application_can_login=data["application_can_login"],
+        prepared_transactions=prepared,
+        sessions=tuple(sessions),
+    )
+
+
+def diagnose(snapshot: Snapshot, *, executor: ExecutorPin | None = None,
+             executor_exited: bool = False) -> dict:
+    """Describe blockers without exposing query text or arbitrary app names."""
+    blockers = []
+    if snapshot.connection_limit != 0:
+        blockers.append("database_connection_limit_not_zero")
+    if snapshot.application_can_login:
+        blockers.append("application_role_can_login")
+    if snapshot.prepared_transactions:
+        blockers.append("prepared_transactions_remain")
+
+    summaries = []
+    for session in snapshot.sessions:
+        identified = bool(
+            executor is not None
+            and session.pid == executor.pid
+            and snapshot.database == executor.database
+            and session.role == executor.role
+            and session.backend_type == "client backend"
+            and session.application_name == executor.application_name
+        )
+        if identified:
+            owner = "identified_executor"
+            blockers.append(
+                "executor_session_remains" if executor_exited else "executor_session_live"
+            )
+        else:
+            owner = "unattributed"
+            blockers.append("unattributed_sessions_remain")
+        summaries.append({
+            "pid": session.pid,
+            "role": session.role if session.role and SAFE_ROLE.fullmatch(session.role) else "other",
+            "backend_type": session.backend_type if session.backend_type in BACKEND_TYPES else "other",
+            "state": session.state if session.state in STATES else "other",
+            "owner": owner,
+        })
+
+    return {
+        "status": "blocked" if blockers else "observed_clear",
+        "blockers": sorted(set(blockers)),
+        "database_connection_limit": snapshot.connection_limit,
+        "application_role_can_login": snapshot.application_can_login,
+        "prepared_transaction_count": snapshot.prepared_transactions,
+        "session_count": len(snapshot.sessions),
+        "sessions": summaries,
+        "executor_process_exited": bool(executor is not None and executor_exited),
+    }
+
+
+def snapshot_sql(database: str = DATABASE) -> str:
+    """Build a bounded read-only query; it deliberately omits query text."""
+    _identifier(database)
+    return (
+        "SELECT json_build_object("
+        f"'database','{database}',"
+        "'maintenance_database',current_database(),"
+        "'maintenance_role',current_user,"
+        "'server_version_num',current_setting('server_version_num')::integer,"
+        f"'connection_limit',(SELECT datconnlimit FROM pg_database WHERE datname='{database}'),"
+        f"'application_can_login',(SELECT rolcanlogin FROM pg_roles WHERE rolname='{APPLICATION_ROLE}'),"
+        f"'prepared_transactions',(SELECT count(*)::integer FROM pg_prepared_xacts WHERE database='{database}'),"
+        "'sessions',(SELECT coalesce(json_agg(json_build_object("
+        "'pid',pid,'role',usename,'backend_type',backend_type,'state',state,"
+        "'application_name',application_name) ORDER BY pid),'[]'::json) "
+        f"FROM pg_stat_activity WHERE datname='{database}' AND pid<>pg_backend_pid())"
+        ");"
+    )
+
+
+def _run(args: list[str], *, timeout: int = 45, check: bool = True):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+    if check and result.returncode:
+        raise DiagnosticError(f"isolated PG15 command returned {result.returncode}")
+    return result
+
+
+class IsolatedAdmin:
+    def __init__(self, container: str):
+        self.container = container
+
+    def sql(self, statement: str, database: str = "postgres") -> str:
+        return _run([
+            "docker", "exec", self.container, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+            "-U", MAINTENANCE_ROLE, "-d", database, "-Atqc", statement,
+        ]).stdout.strip()
+
+    def snapshot(self) -> Snapshot:
+        return parse_snapshot(self.sql(snapshot_sql()), DATABASE)
+
+
+def _wait_for_postmaster(admin: IsolatedAdmin) -> None:
+    for _ in range(80):
+        ready = _run(
+            ["docker", "exec", admin.container, "pg_isready", "-U", MAINTENANCE_ROLE],
+            check=False,
+        )
+        final = _run([
+            "docker", "exec", admin.container, "psql", "-X", "-U", MAINTENANCE_ROLE,
+            "-d", "postgres", "-Atqc", "SHOW listen_addresses;",
+        ], check=False) if ready.returncode == 0 else None
+        if final is not None and final.returncode == 0 and final.stdout.strip() == "*":
+            return
+        time.sleep(0.25)
+    raise DiagnosticError("isolated PG15 final postmaster did not become ready")
+
+
+def _pin_executor(snapshot: Snapshot, app_name: str) -> ExecutorPin:
+    matches = [
+        session for session in snapshot.sessions
+        if session.application_name == app_name
+    ]
+    if (len(matches) != 1 or matches[0].role != MAINTENANCE_ROLE
+            or matches[0].backend_type != "client backend"):
+        raise DiagnosticError("maintenance executor session could not be pinned exactly")
+    return ExecutorPin(matches[0].pid, DATABASE, MAINTENANCE_ROLE, app_name)
+
+
+def rehearse() -> dict:
+    """Run synthetic DDL and adversarial observations in isolated PG15."""
+    project = "bm-g5-session-drain-" + uuid4().hex
+    container = "bm-g5-session-drain-" + uuid4().hex[:12]
+    cleanup_needed = False
+    try:
+        cleanup_needed = True
+        _run([
+            "docker", "run", "--rm", "-d", "--network", "none", "--name", container,
+            "--label", "medievol.g5.session-drain=" + project,
+            "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+            "postgres:15-alpine", "-c", "max_prepared_transactions=4",
+        ], timeout=90)
+        admin = IsolatedAdmin(container)
+        _wait_for_postmaster(admin)
+        admin.sql(f"CREATE ROLE {APPLICATION_ROLE} LOGIN NOINHERIT;")
+        admin.sql(f"CREATE DATABASE {DATABASE};")
+        admin.sql(f"ALTER DATABASE {DATABASE} CONNECTION LIMIT 0;")
+        admin.sql(f"ALTER ROLE {APPLICATION_ROLE} NOLOGIN;")
+        baseline = diagnose(admin.snapshot())
+        if baseline["status"] != "observed_clear":
+            raise DiagnosticError("fenced baseline contains an unexpected blocker")
+
+        app_name = "g5_drain_diag_" + uuid4().hex
+        statement = (
+            f"SELECT set_config('application_name','{app_name}',false);"
+            "SELECT pg_backend_pid();"
+            "CREATE TABLE public.drain_probe(id integer PRIMARY KEY);"
+            "INSERT INTO public.drain_probe VALUES (1);"
+            "SELECT pg_sleep(0.5);"
+        )
+        process = subprocess.Popen([
+            "docker", "exec", container, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+            "-U", MAINTENANCE_ROLE, "-d", DATABASE, "-Atqc", statement,
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        active_snapshot = None
+        pin = None
+        for _ in range(40):
+            candidate = admin.snapshot()
+            if any(row.application_name == app_name for row in candidate.sessions):
+                active_snapshot = candidate
+                pin = _pin_executor(candidate, app_name)
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.025)
+        try:
+            stdout, _ = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise DiagnosticError("synthetic maintenance executor timed out") from None
+        if process.returncode != 0:
+            raise DiagnosticError("synthetic maintenance executor failed")
+        pids = [int(line) for line in stdout.splitlines() if line.isdecimal()]
+        if len(pids) != 1 or (pin is not None and pids[0] != pin.pid):
+            raise DiagnosticError("maintenance executor pid evidence is ambiguous")
+        pin = ExecutorPin(pids[0], DATABASE, MAINTENANCE_ROLE, app_name)
+        live = diagnose(active_snapshot, executor=pin) if active_snapshot else None
+
+        after_exit = []
+        for _ in range(4):
+            observed = diagnose(admin.snapshot(), executor=pin, executor_exited=True)
+            after_exit.append(observed)
+            if observed["session_count"] == 0:
+                break
+            time.sleep(0.025)
+
+        prepared_id = "g5diag_" + uuid4().hex[:20]
+        admin.sql(
+            "BEGIN; INSERT INTO public.drain_probe VALUES (2); "
+            f"PREPARE TRANSACTION '{prepared_id}';",
+            DATABASE,
+        )
+        prepared = diagnose(admin.snapshot(), executor=pin, executor_exited=True)
+        admin.sql(f"ROLLBACK PREPARED '{prepared_id}';", DATABASE)
+
+        admin.sql(f"ALTER ROLE {APPLICATION_ROLE} LOGIN;")
+        role_drift = diagnose(admin.snapshot(), executor=pin, executor_exited=True)
+        admin.sql(f"ALTER ROLE {APPLICATION_ROLE} NOLOGIN;")
+        admin.sql(f"ALTER DATABASE {DATABASE} CONNECTION LIMIT -1;")
+        limit_drift = diagnose(admin.snapshot(), executor=pin, executor_exited=True)
+        admin.sql(f"ALTER DATABASE {DATABASE} CONNECTION LIMIT 0;")
+
+        if live is None or live["status"] != "blocked":
+            raise DiagnosticError("active executor was not observed as a blocker")
+        if "prepared_transactions_remain" not in prepared["blockers"]:
+            raise DiagnosticError("prepared transaction was not identified")
+        if "application_role_can_login" not in role_drift["blockers"]:
+            raise DiagnosticError("application role drift was not identified")
+        if "database_connection_limit_not_zero" not in limit_drift["blockers"]:
+            raise DiagnosticError("database connection-limit drift was not identified")
+        final_snapshot = admin.snapshot()
+        final = diagnose(final_snapshot)
+        return {
+            "server_version_num": final_snapshot.server_version_num,
+            "baseline": baseline,
+            "live_executor": live,
+            "after_executor_exit": after_exit,
+            "prepared_transaction": prepared,
+            "role_drift": role_drift,
+            "database_limit_drift": limit_drift,
+            "final": final,
+            "strict_fence_changed": False,
+        }
+    finally:
+        if cleanup_needed:
+            _run(["docker", "rm", "-f", container], check=False)
+
+
+def main() -> int:
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("CI") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        print("PG15 session diagnostics require GitHub-hosted CI", file=sys.stderr)
+        return 2
+    try:
+        print(json.dumps(rehearse(), sort_keys=True))
+    except (DiagnosticError, subprocess.TimeoutExpired):
+        print("isolated PG15 session diagnostics failed", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
