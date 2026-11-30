@@ -500,7 +500,8 @@ jobs:
           for scenario in success restore-transaction-failure postcommit-mismatch fd-mismatch wrong-predicate wrong-ddl; do
             python3 -m ops.ci_g5_exact_source_recovery "$workspace" --scenario "$scenario"
           done
-          rmdir "$workspace"
+          # Expected fault cases retain fenced fixture evidence until runner disposal.
+          find "$workspace" -mindepth 1 -maxdepth 1 -type d -print
 
   images:
     name: Container images

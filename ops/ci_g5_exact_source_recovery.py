@@ -10,14 +10,15 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 
 from ops.ci_g5_actual_multiwriter import run_case
 from ops.ci_g5_actual_migration import APP, DATABASE
-from ops.ci_g5_full_schema_restore import Fixture, RehearsalError, canonical_schema
-from ops.ci_g5_integrated_runtime import binary
+from ops.ci_g5_full_schema_restore import DB as WITNESS_DB, Fixture, RehearsalError, canonical_schema
+from ops.ci_g5_integrated_runtime import binary, docker_command, docker_env
 from ops.ci_g5_multiwriter_source_restore import SourceRestorePort, quote
 from ops.ci_g5_catalog_equivalence import index_metadata, extension_inventory
 from ops.ci_g5_logical_clone import identity as witness_identity
@@ -314,6 +315,29 @@ def assert_role_identity(expected, observed, *, same_source=True):
     _require(observed_value == expected_value, "application role identity changed")
 
 
+class InjectedRestoreFailure(StateError):
+    """The intended SQL fault was observed after the reconstruction statement."""
+
+
+def execute_restore_transaction(database_id, payload, *, inject_failure=False):
+    args = ["exec", "-i", database_id, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+            "-v", "VERBOSITY=verbose", "-U", "postgres", "-d", DATABASE]
+    if not inject_failure:
+        binary(args, input=payload)
+        return
+    marker = b"G5_RECONSTRUCTION_REACHED_INJECTION"
+    _require(payload.endswith(b"\\echo G5_RECONSTRUCTION_REACHED_INJECTION\nSELECT 1/0;\n"),
+             "missing deliberate restore failure marker")
+    result = subprocess.run(docker_command(args), env=docker_env(), input=payload,
+                            capture_output=True, timeout=45, check=False)
+    errors = [line for line in result.stderr.splitlines() if b"ERROR:" in line]
+    _require(result.returncode == 3 and marker in result.stdout.splitlines()
+             and len(errors) == 1
+             and re.search(rb"ERROR:\s+22012:\s+division by zero", errors[0]),
+             "restore failure was not the intended SQL injection")
+    raise InjectedRestoreFailure("verified reconstruction transaction rejected by injected division by zero")
+
+
 def _read_pinned_archive(port):
     _require(port.pin is not None and port.pin._fd is not None,
              "verified source descriptor missing")
@@ -427,7 +451,7 @@ class ExactSourceRecoveryPort(SourceRestorePort):
             assert_archive_catalog(self.baseline["catalog"], canonical_schema(archive_catalog))
             binary(
                 ["exec", "-i", witness.name, "pg_restore", "--single-transaction",
-                 "--exit-on-error", "-U", "postgres", "-d", DATABASE],
+                 "--exit-on-error", "-U", "postgres", "-d", WITNESS_DB],
                 input=payload,
             )
             _require(witness_identity(witness) == witness_identity_before,
@@ -438,7 +462,7 @@ class ExactSourceRecoveryPort(SourceRestorePort):
             restored["hash"] = _schema_fingerprint(
                 witness.dump("--schema-only", "--no-owner", "--no-privileges").decode("utf-8")
             )
-            restored["database"] = self._database_metadata(witness.admin.scalar)
+            restored["database"] = self._database_metadata(witness.admin.scalar, WITNESS_DB)
             restored["namespace"] = witness.admin.scalar(
                 "SELECT jsonb_build_object('owner',pg_get_userbyid(nspowner),'acl',nspacl) "
                 "FROM pg_namespace WHERE nspname='public';"
@@ -462,7 +486,7 @@ class ExactSourceRecoveryPort(SourceRestorePort):
             exact["hash"] = _schema_fingerprint(
                 witness.dump("--schema-only", "--no-owner", "--no-privileges").decode("utf-8")
             )
-            exact["database"] = self._database_metadata(witness.admin.scalar)
+            exact["database"] = self._database_metadata(witness.admin.scalar, WITNESS_DB)
             exact["namespace"] = witness.admin.scalar(
                 "SELECT jsonb_build_object('owner',pg_get_userbyid(nspowner),'acl',nspacl) "
                 "FROM pg_namespace WHERE nspname='public';"
@@ -521,11 +545,12 @@ class ExactSourceRecoveryPort(SourceRestorePort):
         self.assert_source_unchanged()
 
     @staticmethod
-    def _database_metadata(scalar):
+    def _database_metadata(scalar, database):
+        _require(database in {DATABASE, WITNESS_DB}, "unsupported recovery database")
         return scalar(
             "SELECT jsonb_build_object('owner',datdba,'acl',datacl,'encoding',encoding,"
             "'collate',datcollate,'ctype',datctype,'limit',datconnlimit,"
-            f"'allow',datallowconn) FROM pg_database WHERE datname='{DATABASE}';",
+            f"'allow',datallowconn) FROM pg_database WHERE datname='{database}';",
             "postgres",
         )
 
@@ -586,14 +611,11 @@ class ExactSourceRecoveryPort(SourceRestorePort):
             b"BEGIN;\nDROP SCHEMA public CASCADE;\n" + bootstrap + sql
             + b"\n" + _migration_rebuild_sql().encode("utf-8")
             + (
-                b"\nSELECT 1/0;\n"
+                b"\n\\echo G5_RECONSTRUCTION_REACHED_INJECTION\nSELECT 1/0;\n"
                 if self.scenario == "restore-transaction-failure" else b"\nCOMMIT;\n"
             ))
-        binary(
-            ["exec", "-i", self.prep.database, "psql", "-X", "-v", "ON_ERROR_STOP=1",
-             "-U", "postgres", "-d", DATABASE],
-            input=transaction,
-        )
+        execute_restore_transaction(self.prep.database, transaction,
+                                    inject_failure=self.scenario == "restore-transaction-failure")
         if self.scenario == "postcommit-mismatch":
             self.sql(f'UPDATE messages SET "read"=false WHERE id={self.message_id};')
         self.verify_continuity(identity)
@@ -640,12 +662,15 @@ def rehearse_exact_source_recovery(preparation, message_id, flight, scenario="su
                      ), "unexpected lifecycle recovery result")
         except Exception as error:
             expected = {
-                "restore-transaction-failure": "isolated binary Docker command failed",
+                "restore-transaction-failure": "verified reconstruction transaction rejected by injected division by zero",
                 "postcommit-mismatch": "post-commit exact source fingerprint mismatch",
                 "fd-mismatch": "backup descriptor identity changed",
             }.get(scenario)
-            _require(expected is not None and expected in str(error),
-                     "unexpected recovery failure")
+            if expected is None or expected not in str(error):
+                raise
+            if scenario == "restore-transaction-failure":
+                _require(type(error) is InjectedRestoreFailure,
+                         "restore failure not positively classified")
             if scenario == "restore-transaction-failure":
                 _require(port.inventory() == port.candidate,
                          "failed restore transaction did not retain the candidate")

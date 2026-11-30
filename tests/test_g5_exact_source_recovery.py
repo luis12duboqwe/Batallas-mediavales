@@ -393,3 +393,29 @@ def test_no_automatic_restore_after_committed_writers_allowed(tmp_path):
     assert port.store.show().phase is Phase.COMMITTED_WRITERS_ALLOWED
     assert "restore" not in port.calls
     assert port.data == b"candidate remains"
+
+
+def test_witness_database_metadata_targets_actual_witness():
+    seen = []
+    def scalar(sql, db):
+        seen.append((sql, db))
+        return "metadata"
+    assert recovery.ExactSourceRecoveryPort._database_metadata(scalar, recovery.WITNESS_DB) == "metadata"
+    assert "datname='g5_full_schema'" in seen[0][0]
+    assert seen[0][1] == "postgres"
+
+
+@pytest.mark.parametrize("code,stdout,stderr,classified", [
+    (3,b"G5_RECONSTRUCTION_REACHED_INJECTION\n",b"ERROR:  22012: division by zero\n",True),
+    (1,b"",b"ERROR:  22012: division by zero\n",False),
+    (3,b"",b"ERROR:  22012: division by zero\n",False),
+    (3,b"G5_RECONSTRUCTION_REACHED_INJECTION\n",b"ERROR:  42P01: missing table\n",False),
+])
+def test_restore_failure_requires_exact_injection(monkeypatch, code, stdout, stderr, classified):
+    from types import SimpleNamespace
+    monkeypatch.setattr(recovery.subprocess, "run",
+                        lambda *a, **kw: SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr))
+    payload = b"BEGIN;\n\\echo G5_RECONSTRUCTION_REACHED_INJECTION\nSELECT 1/0;\n"
+    with pytest.raises(recovery.InjectedRestoreFailure if classified else StateError) as error:
+        recovery.execute_restore_transaction("fixture", payload, inject_failure=True)
+    assert isinstance(error.value, recovery.InjectedRestoreFailure) == classified
