@@ -419,3 +419,26 @@ def test_restore_failure_requires_exact_injection(monkeypatch, code, stdout, std
     with pytest.raises(recovery.InjectedRestoreFailure if classified else StateError) as error:
         recovery.execute_restore_transaction("fixture", payload, inject_failure=True)
     assert isinstance(error.value, recovery.InjectedRestoreFailure) == classified
+
+
+def test_post_rebuild_requires_exact_catalog_and_migration_typed_shape():
+    before, after = _evidence(), _evidence()
+    after["typed"] = "same validated migration predicate with different parser locations"
+    seen = []
+    def checker(left, right, form):
+        seen.append((left, right, form))
+        return form == "migration"
+    recovery.assert_exact_post_restore(_inventory(), _inventory(), before, after,
+                                       checker=checker, source_shape=True)
+    assert seen == [(before["typed"], after["typed"], "migration")]
+    with pytest.raises(StateError, match="original migration shape"):
+        recovery.assert_exact_post_restore(_inventory(), _inventory(), before, after,
+                                           checker=checker, source_shape=False)
+    with pytest.raises(StateError, match="predicate"):
+        recovery.assert_exact_post_restore(_inventory(), _inventory(), before, after,
+                                           checker=lambda *args: False, source_shape=True)
+    changed = _inventory()
+    changed["hash"] = "b"*64
+    with pytest.raises(StateError, match="post-commit exact"):
+        recovery.assert_exact_post_restore(_inventory(), changed, before, after,
+                                           checker=checker, source_shape=True)

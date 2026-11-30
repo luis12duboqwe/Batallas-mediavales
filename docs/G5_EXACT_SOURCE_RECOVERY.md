@@ -67,3 +67,7 @@ The runner refuses non-hosted environments and creates no public port or
 external resource. A failed transactional restore leaves the candidate state
 and fixture evidence for diagnosis; it does not clean up an uncertain source.
 The maintainer must separately review and integrate any workflow invocation.
+
+## Ajuste del control de reconstrucción
+
+El ensayo alojado 46536510756 alcanzó el testigo reconstruido y rechazó la igualdad byte a byte de evidencia interna pg_node_tree. La comparación #247 ya valida ambos árboles tipados y los literales fijos, sin requerir posiciones de parser iguales. Se mantiene igualdad exacta del catálogo completo, fingerprint del planner, filas, secuencias, ACL, dependencias e identidad; se exige forma de migración original en post-restore. La evidencia raw de la fuente sin mutar sigue siendo exacta. Nueva regresión y CI pendientes.
