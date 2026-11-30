@@ -547,6 +547,18 @@ jobs:
           python -m venv "$RUNNER_TEMP/g5-catalog-venv"
           "$RUNNER_TEMP/g5-catalog-venv/bin/python" -m pip install pytest==9.1.1
           "$RUNNER_TEMP/g5-catalog-venv/bin/python" -m pytest --noconftest -o addopts='' -q -s tests/test_g5_catalog_equivalence_ci.py
+      - name: Rehearse exact PG15 catalog reconstruction and live adversaries
+        timeout-minutes: 30
+        env:
+          CI: "true"
+          G5_EXACT_LIVE: "1"
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          test "$(docker image inspect -f '{{.Id}}' medievol-g5-backend:ci)" = "$(docker image inspect -f '{{.Id}}' "bm-g5-full-schema-head:$(git rev-parse HEAD)")"
+          docker --host unix:///var/run/docker.sock pull postgres@sha256:71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875
+          python -m ops.ci_g5_exact_catalog_reconstruction
+          "$RUNNER_TEMP/g5-catalog-venv/bin/python" -m pytest --noconftest -o addopts='' -q -s tests/test_g5_exact_catalog_reconstruction.py
       - name: Build frontend image
         run: docker build --tag medievol-g5-frontend:ci --file batalla_medieval_frontend/Dockerfile batalla_medieval_frontend
       - name: Verify shipped frontend is readable to Nginx
