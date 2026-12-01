@@ -30,6 +30,11 @@ jobs:
           # A nonzero intermediate audit is expected while i18next needs a major upgrade.
           npm audit fix --package-lock-only --ignore-scripts || echo "Intermediate audit still reports issues"
           npm install --package-lock-only --ignore-scripts --save-exact 'i18next@>=26.3.4 <27' 'react-router-dom@>=7.18.5 <8'
+          # A newly surfaced ws advisory also needs a patched compatible major.
+          npm view 'ws@>8.22.2 <9' version --json
+          npm view engine.io-client@latest dependencies.ws
+          npm pkg set 'overrides.ws=>8.22.2 <9'
+          npm install --package-lock-only --ignore-scripts
           node --input-type=module <<'NODE'
           import fs from 'node:fs';
           import crypto from 'node:crypto';
