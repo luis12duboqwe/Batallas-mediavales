@@ -469,3 +469,33 @@ def test_fd_mismatch_reaches_identity_gate_not_unsafe_descriptor(tmp_path):
             pin.verify(identity, original.fileno())
             with pytest.raises(StateError, match="backup descriptor identity changed"):
                 pin.verify(identity, other.fileno())
+
+def test_scheduled_autovacuum_disabled_only_in_source_restore_lab():
+    from ops.ci_g5_actual_multiwriter import _fixture_database_args
+    normal = _fixture_database_args(source_restore=False)
+    isolated = _fixture_database_args(source_restore=True)
+    assert normal[-1] == "postgres:15-alpine"
+    assert isolated == normal + ["-c", "autovacuum=off"]
+
+
+@pytest.mark.parametrize("observed", ["on", "", "unknown"])
+def test_source_restore_lab_refuses_unverified_autovacuum_setting(observed):
+    from types import SimpleNamespace
+    from ops.ci_g5_actual_multiwriter import _verify_fixture_autovacuum
+    admin = SimpleNamespace(sql=lambda query: observed)
+    with pytest.raises(StateError, match="autovacuum setting not applied"):
+        _verify_fixture_autovacuum(admin, source_restore=True)
+
+
+def test_source_restore_lab_requires_off_but_normal_fixture_unchanged():
+    from types import SimpleNamespace
+    from ops.ci_g5_actual_multiwriter import _verify_fixture_autovacuum
+    queries = []
+    def sql(query):
+        queries.append(query)
+        return "off"
+    admin = SimpleNamespace(sql=sql)
+    _verify_fixture_autovacuum(admin, source_restore=False)
+    assert queries == []
+    _verify_fixture_autovacuum(admin, source_restore=True)
+    assert queries == ["SHOW autovacuum;"]
