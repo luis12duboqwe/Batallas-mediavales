@@ -57,6 +57,29 @@ def require_committed(phase):
         raise StateError("candidate runtime or edge requires durable COMMITTED state")
 
 
+def _direct_backend_call(image, network, address, action, payload):
+    """Probe the selected backend, not the edge's /api rewrite route."""
+    import ipaddress
+    try:
+        ip = ipaddress.IPv4Address(address)
+    except (ValueError, TypeError):
+        raise StateError("invalid direct backend address") from None
+    if action not in {"register", "verify", "login", "join"}:
+        raise StateError("unsupported direct backend action")
+    script = transition.PLAYER_CLIENT.replace('"/api/', '"/')
+    command = ["run", "--rm", "--network", network,
+               "--label", "medievol.g5.edge-fixture=" + network,
+               image, "python", "-c", script, f"http://{ip}:8000", action,
+               json.dumps(payload, separators=(",", ":"))]
+    try:
+        result = json.loads(transition.run(command))
+    except (ValueError, TypeError, RuntimeError) as error:
+        raise StateError(f"direct backend {action} proof failed") from None
+    if not isinstance(result, dict):
+        raise StateError(f"direct backend {action} response was invalid")
+    return result
+
+
 def _secondary_backend_id(members, primary):
     ids = [cid for cid, service in members.items() if service == "backend" and cid != primary]
     if (members.get(primary) != "backend" or len(ids) != 1
@@ -404,7 +427,7 @@ class PairTransitionPort(transition.TransitionPort):
         username = "g5_pair_previous_" + uuid4().hex[:12]
         payload = {"username": username, "email": username + "@example.com",
                    "password": "G5-Pair-Previous-2026!"}
-        transition._app_call(
+        _direct_backend_call(
             self.images["previous"], self.project,
             transition._container_ip(backend, self.project), "register", payload,
         )
@@ -417,10 +440,10 @@ class PairTransitionPort(transition.TransitionPort):
             transition.DATABASE,
         )
         address = transition._container_ip(backend, self.project)
-        transition._app_call(
+        _direct_backend_call(
             self.images["previous"], self.project, address, "verify", {"token": verify},
         )
-        access = transition._app_call(
+        access = _direct_backend_call(
             self.images["previous"], self.project, address, "login",
             {"username": username, "password": payload["password"]},
         ).get("access_token")
@@ -437,7 +460,7 @@ class PairTransitionPort(transition.TransitionPort):
         world_id = int(self.admin.sql(
             "SELECT id FROM worlds WHERE name='Mundo 1';", transition.DATABASE,
         ))
-        transition._app_call(
+        _direct_backend_call(
             self.images["previous"], self.project,
             transition._container_ip(_secondary_backend_id(self.previous_pair, self.previous),
                                      self.project),
@@ -738,7 +761,7 @@ class PairTransitionPort(transition.TransitionPort):
         username = "g5_pair_candidate_" + uuid4().hex[:12]
         payload = {"username": username, "email": username + "@example.com",
                    "password": "G5-Pair-Candidate-2026!"}
-        transition._app_call(
+        _direct_backend_call(
             self.images["candidate"], self.project,
             transition._container_ip(backend, self.project), "register", payload,
         )
@@ -752,17 +775,17 @@ class PairTransitionPort(transition.TransitionPort):
             transition.DATABASE,
         )
         address = transition._container_ip(backend, self.project)
-        transition._app_call(
+        _direct_backend_call(
             self.images["candidate"], self.project, address, "verify",
             {"token": verification},
         )
-        login = transition._app_call(
+        login = _direct_backend_call(
             self.images["candidate"], self.project, address, "login",
             {"username": username, "password": payload["password"]},
         ).get("access_token")
         if not isinstance(login, str) or not login:
             raise StateError("secondary candidate backend authentication failed")
-        transition._app_call(
+        _direct_backend_call(
             self.images["candidate"], self.project, address, "join",
             {"world": self.world_id, "token": login},
         )

@@ -238,3 +238,17 @@ def test_archive_builder_extracts_into_new_private_child_before_docker(monkeypat
     with pytest.raises(StateError, match="immutable archive image build failed"):
         pair._build_archive_image(None, PREVIOUS_SOURCE, "fixture", None, "python@sha256:"+"a"*64)
     assert len(seen) == 1 and not seen[0].exists()
+
+
+def test_direct_secondary_backend_uses_port_and_native_routes(monkeypatch):
+    from ops import ci_g5_release_pair as pair
+    seen = []
+    monkeypatch.setattr(pair.transition, "run", lambda args: seen.append(args) or '{"access_token":"fixture"}')
+    assert pair._direct_backend_call(PREVIOUS_IMAGE, "fixture", "10.1.2.3",
+                                     "login", {"username":"fixture"})["access_token"] == "fixture"
+    args = seen[0]
+    assert "http://10.1.2.3:8000" in args
+    script = args[args.index("-c")+1]
+    assert '"/auth/token"' in script and '"/api/auth/token"' not in script
+    with pytest.raises(StateError, match="invalid direct"):
+        pair._direct_backend_call(PREVIOUS_IMAGE, "fixture", "untrusted", "login", {})

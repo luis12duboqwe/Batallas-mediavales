@@ -86,3 +86,7 @@ de catálogo.
 ## Corrección de preparación del archive
 
 El CI 46536392138 falló antes de construir la imagen: mkdtemp ya crea el directorio raíz. Ahora se extrae en un hijo inexistente privado, manteniendo el rechazo de rutas inseguras. Regresión verifica el contexto y Dockerfile fijado antes de invocar Docker. CI pendiente.
+
+## Corrección de ruta directa secundaria
+
+Job 142280041040 llegó a la prueba HTTP y falló respuesta inválida. Las llamadas directas al segundo backend usaban el cliente del edge (puerto 80 y prefijo /api). Se usa puerto 8000 y rutas nativas solo para la prueba directa, manteniendo las demás pruebas del edge. Regresión del comando/rutas; CI pendiente. No se atribuyen todos los fallos HTTP posibles a esta causa.
