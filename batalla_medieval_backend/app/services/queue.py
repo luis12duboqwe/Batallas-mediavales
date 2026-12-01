@@ -94,36 +94,18 @@ def _settle_due_training_economy(
 
 
 def _settle_due_movement_economy(
-    db: Session,
-) -> list[tuple[int, dict[str, float]]]:
-    """Settle upkeep before due movements change troop ownership/counts.
-
-    Movement rows are locked before city rows, matching the resolver's existing
-    first lock. Stable city-id ordering prevents two overlapping movements from
-    taking city locks in opposite orders.
-    """
-
-    now = utc_now()
-    due_movements = (
-        db.query(models.Movement)
-        .filter(
-            models.Movement.arrival_time <= now,
-            models.Movement.status == "ongoing",
-            models.Movement.world_id.in_(
-                db.query(models.World.id).filter(models.World.lifecycle_status == "open")
-            ),
-        )
-        .order_by(models.Movement.id.asc())
-        .with_for_update(skip_locked=True)
-        .all()
-    )
+    db: Session, *, now=None,
+) -> tuple[list[tuple[int, dict[str, float]]], list[int]]:
+    """Claim once before settling upkeep, with movement-before-city locks."""
+    now = now or utc_now()
+    due_movements = movement._claim_due_movements(db, now)
     city_ids: set[int] = set()
     for due_movement in due_movements:
         if due_movement.origin_city_id is not None:
             city_ids.add(due_movement.origin_city_id)
         if due_movement.target_city_id is not None:
             city_ids.add(due_movement.target_city_id)
-    return _settle_cities(db, city_ids)
+    return _settle_cities(db, city_ids), [row.id for row in due_movements]
 
 
 def _record_settled_resource_gains(
@@ -153,8 +135,11 @@ def process_all_queues(db: Session) -> dict:
     # Combat/spy losses and reinforcement arrival can change troop counts or
     # which city pays upkeep. Settle both endpoints while the movement is still
     # ongoing, then resolve the transition under the held movement/city locks.
-    movement_settlements = _settle_due_movement_economy(db)
-    finished_movements = movement.resolve_due_movements(db)
+    movement_now = utc_now()
+    movement_settlements, movement_ids = _settle_due_movement_economy(db, now=movement_now)
+    finished_movements = movement.resolve_due_movements(
+        db, now=movement_now, movement_ids=movement_ids
+    )
     _record_settled_resource_gains(db, movement_settlements)
 
     for finished in finished_buildings:

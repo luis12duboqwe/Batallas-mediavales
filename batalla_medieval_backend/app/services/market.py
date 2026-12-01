@@ -4,7 +4,7 @@ from datetime import timedelta
 from typing import Dict, List
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import false, or_, update
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
@@ -12,7 +12,7 @@ from ..utils import utc_now
 from . import anticheat, balance
 from . import event as event_service
 from . import movement as movement_service
-from . import production
+from . import production, world_lifecycle
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,7 @@ def _get_available_merchants(db: Session, city: models.City) -> int:
             models.Movement.movement_type == "transport",
             models.Movement.status == "ongoing",
         )
+        .populate_existing()
         .all()
     )
     used_capacity = sum(_movement_resource_total(move) for move in ongoing_transports)
@@ -88,6 +89,7 @@ def _get_available_merchants(db: Session, city: models.City) -> int:
             models.Movement.movement_type == "transport_return",
             models.Movement.status == "ongoing",
         )
+        .populate_existing()
         .all()
     )
     used_capacity += sum(
@@ -98,6 +100,7 @@ def _get_available_merchants(db: Session, city: models.City) -> int:
     active_offers = (
         db.query(models.MarketOffer)
         .filter(models.MarketOffer.city_id == city.id)
+        .populate_existing()
         .all()
     )
     used_capacity += sum(max(int(offer.offer_amount), 0) for offer in active_offers)
@@ -241,12 +244,49 @@ def _audit_transport_after_commit(
         )
 
 
+def _reserve_market_city(db: Session, city: models.City) -> models.City:
+    """Serialize SQLite market mutations before reading balances or offers.
+
+    PostgreSQL keeps the existing offer-first and sorted city row locks.
+    SQLite's FOR UPDATE is a no-op; a no-op DML obtains the database writer
+    reservation before any authoritative economic read. Never retry a
+    transaction that might already have committed.
+    """
+    if db.get_bind().dialect.name != "sqlite":
+        return city
+    city_id, owner_id, world_id = city.id, city.owner_id, city.world_id
+    pending = db.new.union(db.deleted).union(
+        obj for obj in db.dirty if db.is_modified(obj)
+    )
+    if any(isinstance(obj, (models.City, models.Building, models.MarketOffer,
+                            models.Movement, models.World, models.AllianceMember))
+           for obj in pending):
+        raise RuntimeError("Pending market economy changes must be resolved by the caller")
+    try:
+        with db.no_autoflush:
+            db.execute(update(models.MarketOffer).where(false())
+                       .values(id=models.MarketOffer.id)
+                       .execution_options(synchronize_session=False))
+        world_lifecycle.require_world_open_http(db, world_id)
+        refreshed = (db.query(models.City)
+                     .filter_by(id=city_id, owner_id=owner_id, world_id=world_id)
+                     .populate_existing().one_or_none())
+        if refreshed is None or owner_id is None:
+            raise HTTPException(status_code=404, detail="Market city not found")
+        db.expire(refreshed, ["buildings", "world", "owner"])
+        return refreshed
+    except Exception:
+        db.rollback()
+        raise
+
+
 def create_offer(
     db: Session, city: models.City, offer: schemas.MarketOfferCreate
 ) -> models.MarketOffer:
     """Reserve resources for one bounded market offer under the city row lock."""
 
     _validate_offer_contract(offer)
+    city = _reserve_market_city(db, city)
     city, production_gains = production.lock_and_recalculate_resources(db, city)
     db.expire(city, ["buildings"])
 
@@ -313,6 +353,7 @@ def npc_trade(
     if offer_type not in production.RESOURCE_FIELDS or request_type not in production.RESOURCE_FIELDS:
         raise HTTPException(status_code=400, detail="Invalid resource type")
 
+    city = _reserve_market_city(db, city)
     city, production_gains = production.lock_and_recalculate_resources(db, city)
     db.expire(city, ["buildings"])
 
@@ -411,6 +452,7 @@ def accept_offer(db: Session, buyer_city: models.City, offer_id: int):
     """Atomically consume one authorized offer and create both transports."""
 
     production_gains: Dict[str, float] = {}
+    buyer_city = _reserve_market_city(db, buyer_city)
     try:
         offer = (
             db.query(models.MarketOffer)
@@ -419,6 +461,7 @@ def accept_offer(db: Session, buyer_city: models.City, offer_id: int):
                 models.MarketOffer.world_id == buyer_city.world_id,
             )
             .with_for_update()
+            .populate_existing()
             .one_or_none()
         )
         if not offer:
@@ -514,6 +557,7 @@ def accept_offer(db: Session, buyer_city: models.City, offer_id: int):
 def cancel_offer(db: Session, city: models.City, offer_id: int):
     """Cancel and refund an offer exactly once."""
 
+    city = _reserve_market_city(db, city)
     offer = (
         db.query(models.MarketOffer)
         .filter(
@@ -521,9 +565,11 @@ def cancel_offer(db: Session, city: models.City, offer_id: int):
             models.MarketOffer.world_id == city.world_id,
         )
         .with_for_update()
+        .populate_existing()
         .first()
     )
     if not offer:
+        db.rollback()
         raise HTTPException(status_code=404, detail="Offer not found")
 
     if offer.city_id != city.id:
@@ -558,6 +604,7 @@ def send_resources(
     total_amount = sum(normalized.values())
     production_gains: Dict[str, float] = {}
 
+    origin_city = _reserve_market_city(db, origin_city)
     try:
         if request.target_city_id == origin_city.id:
             raise HTTPException(status_code=400, detail="Origin and target city must be different")
