@@ -360,3 +360,44 @@ def test_executor_handshake_holds_input_until_exact_observation(monkeypatch):
     assert observed is live and pin.pid == 42
     assert [entry[0] for entry in events] == ["write", "flush", "snapshot", "communicate"]
     assert events[-1][1] == "\\q\n"
+
+
+@pytest.mark.parametrize("gate", [0, 1])
+def test_same_statement_diagnostic_preserves_strict_gate(gate, capsys):
+    from ops.ci_g5_multiwriter_source_restore import _ObservedFenceSession
+    from ops.g5_pg15_writer_fence import Pg15PersistentFence, Pg15FenceTarget
+    calls = []
+    def query(statement):
+        calls.append(statement)
+        if "json_build_object('gate'" in statement:
+            return json.dumps({"gate": gate, "snapshot": json.loads(payload(
+                sessions=[session(application_name="secret-never-log")] if gate == 0 else []
+            ))})
+        return "1"
+    target = Pg15FenceTarget(DATABASE, diagnostics.APPLICATION_ROLE,
+                             diagnostics.MAINTENANCE_ROLE)
+    original = SimpleNamespace(query_fresh=query)
+    observed = _ObservedFenceSession(original, target)
+    fence = Pg15PersistentFence(target, observed)
+    if gate == 0:
+        with pytest.raises(FenceError, match="writer fence is not closed"):
+            fence.assert_closed()
+    else:
+        fence.assert_closed()
+    assert len(calls) == 2
+    assert observed.statement.rstrip(";") in calls[1]
+    assert "pg_stat_activity" in calls[1] and "pg_terminate_backend" not in calls[1]
+    output = capsys.readouterr().err
+    assert "secret-never-log" not in output
+    assert ("unattributed_sessions_remain" in output) == (gate == 0)
+
+
+def test_same_statement_diagnostic_rejects_ambiguous_result():
+    from ops.ci_g5_multiwriter_source_restore import _ObservedFenceSession
+    from ops.g5_pg15_writer_fence import Pg15FenceTarget
+    target = Pg15FenceTarget(DATABASE, diagnostics.APPLICATION_ROLE,
+                             diagnostics.MAINTENANCE_ROLE)
+    observed = _ObservedFenceSession(SimpleNamespace(
+        query_fresh=lambda _: '{"gate":true,"snapshot":{}}'), target)
+    with pytest.raises(FenceError, match="ambiguous"):
+        observed.query_fresh(observed.statement)

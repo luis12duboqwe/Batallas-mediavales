@@ -75,3 +75,7 @@ El ensayo alojado 46536510756 alcanzó el testigo reconstruido y rechazó la igu
 ## Evidencia alojada 1 de diciembre
 
 HEAD 379dab12efac8dbd2dbbc260c2345aab4b53e47c, Validation 46541139144 job 142279813436: success, restore-transaction-failure y postcommit-mismatch aprobados. Source/restored hash exacto e52c9d7b99f3ec455631eec44934ee7c0ad8ceb7765462cb3e80220d407ce12b en caso positivo; mismo contenedor/volumen/rol y escritores cerrados. fd-mismatch falló por descriptor temporal vacío y sin enlace, antes del control de identidad. Nuevo adversario usa archivo privado con enlace y contenido; no modifica PinnedBackup. Tres casos restantes pendientes. Codex agotó cuota de revisiones; no se certifica el PR.
+
+## Evidencia de rechazo en la misma consulta
+
+Validation 46747114552, job 142999800887: restauración exacta positiva y fallo transaccional aprobados. El escenario siguiente rechazó el fence; diagnóstico posterior indicó cero sesiones, limit=0, NOLOGIN y sin prepared xacts. No demuestra la causa original. Se añade adaptador exclusivo SourceRestorePort que ejecuta la expresión CASE original sin modificación, junto a snapshot sanitizado en la misma consulta, y devuelve el mismo escalar; cero sigue rechazado, sin reintentos o terminación. Tres regresiones. La barrera no se debilita y la causa sigue pendiente de evidencia.

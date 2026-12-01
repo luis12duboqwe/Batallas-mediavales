@@ -67,12 +67,66 @@ def classify_restored(before, after, *, source_predicate=None, restored_predicat
     return "source_restored_exact_catalog_barrier_pending"
 
 
+class _ObservedFenceSession:
+    """Capture the rejected gate and diagnostic in the same SQL statement.
+
+    Fixture only. Return the unchanged exact gate result; never retry, suppress
+    a blocker or terminate a session based on this diagnostic.
+    """
+    def __init__(self, original, target):
+        self.original = original
+        database, app = target.database, target.application_role
+        self.statement = (
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_database "
+            f"WHERE datname='{database}' AND datconnlimit=0) "
+            "AND EXISTS (SELECT 1 FROM pg_roles "
+            f"WHERE rolname='{app}' AND NOT rolcanlogin) "
+            "AND NOT EXISTS (SELECT 1 FROM pg_stat_activity "
+            f"WHERE datname='{database}') "
+            "AND NOT EXISTS (SELECT 1 FROM pg_prepared_xacts "
+            f"WHERE database='{database}') "
+            "THEN 1 ELSE 0 END;"
+        )
+        self.database = database
+
+    def query_fresh(self, statement):
+        if statement != self.statement:
+            return self.original.query_fresh(statement)
+        # Preserve the original CASE expression verbatim. PostgreSQL uses
+        # the same transaction statistics snapshot for both subqueries.
+        combined = (
+            "SELECT json_build_object('gate',(" + statement.rstrip(";")
+            + "), 'snapshot',(" + snapshot_sql(self.database).rstrip(";") + "));"
+        )
+        result = json.loads(self.original.query_fresh(combined))
+        if (not isinstance(result, dict) or set(result) != {"gate", "snapshot"}
+                or type(result["gate"]) is not int or result["gate"] not in (0, 1)):
+            raise FenceError("same-statement fence evidence is ambiguous")
+        if result["gate"] == 0:
+            try:
+                observation = diagnose(parse_snapshot(json.dumps(result["snapshot"]),
+                                                      self.database))
+            except Exception:
+                observation = {"status": "unavailable",
+                               "blockers": ["same_statement_observation_unavailable"]}
+            try:
+                print("G5 PostgreSQL fence observation (rejected statement): "
+                      + json.dumps(observation, sort_keys=True), file=sys.stderr)
+            except OSError:
+                pass
+        return str(result["gate"])
+
+    def execute_committed(self, statement):
+        return self.original.execute_committed(statement)
+
+
 class SourceRestorePort:
     def __init__(self, preparation, message_id, flight):
         require_hosted()
         expect(type(preparation) is Preparation and type(message_id) is int
                and message_id > 0 and flight is not None, "not an owned multiwriter fixture")
         self.prep, self.request = preparation, preparation.request
+        preparation.sql.session = _ObservedFenceSession(preparation.sql.session, preparation.sql.target)
         self.message_id, self.flight = message_id, flight
         self.source = self.pin = self.baseline = self.candidate = None
         self.restored = self.outcome = self.flight_result = None
