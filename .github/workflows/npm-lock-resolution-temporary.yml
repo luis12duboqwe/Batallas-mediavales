@@ -22,12 +22,14 @@ jobs:
         working-directory: batalla_medieval_frontend
         run: |
           set -euo pipefail
-          npm view cross-spawn@7.0.7 version
-          npm view i18next@26.3.4 version
-          npm view react-router-dom@7.18.5 version
+          npm view cross-spawn versions --json
+          npm view i18next@latest version
+          npm view react-router-dom@latest version
           npm view react-i18next@16.4.1 peerDependencies --json
-          npm pkg set 'overrides.cross-spawn=^7.0.7'
-          npm install --package-lock-only --ignore-scripts --save-exact i18next@26.3.4 react-router-dom@7.18.5
+          # Let npm select actual published safe versions for the in-range fixes.
+          # A nonzero intermediate audit is expected while i18next needs a major upgrade.
+          npm audit fix --package-lock-only --ignore-scripts || echo "Intermediate audit still reports issues"
+          npm install --package-lock-only --ignore-scripts --save-exact 'i18next@>=26.3.4 <27' 'react-router-dom@>=7.18.5 <8'
           node --input-type=module <<'NODE'
           import fs from 'node:fs';
           import crypto from 'node:crypto';
