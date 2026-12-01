@@ -197,8 +197,7 @@ jobs:
         working-directory: batalla_medieval_frontend
         run: |
           npm ci
-          npm install --no-save --package-lock=false @playwright/test@1.55.0
-          npx playwright install --with-deps chromium
+          bash ../scripts/ci_install_playwright.sh chromium
       - name: Prepare E2E database
         run: |
           alembic -c batalla_medieval_backend/alembic.ini upgrade head
@@ -289,8 +288,7 @@ jobs:
         working-directory: batalla_medieval_frontend
         run: |
           npm ci
-          npm install --no-save --package-lock=false @playwright/test@1.55.0
-          npx playwright install --with-deps chromium
+          bash ../scripts/ci_install_playwright.sh chromium
       - name: Prepare G21/G22 database
         run: |
           alembic -c batalla_medieval_backend/alembic.ini upgrade head
@@ -486,6 +484,19 @@ jobs:
           for scenario in edge-failure lost-response lost-response-after-write; do
             python3 -m ops.ci_g5_multiwriter_commit "$scenario" "$workspace"
           done
+          rmdir "$workspace"
+      - name: Rehearse seven pre-migration coordinator interruption boundaries
+        timeout-minutes: 40
+        env:
+          CI: "true"
+          G5_PREMUTATION_RECOVERY_LIVE: "1"
+        run: |
+          set -euo pipefail
+          docker pull postgres:15-alpine
+          docker pull nginx:1.28-alpine
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-premutation.XXXXXX")"
+          chmod 700 "$workspace"
+          python3 -m ops.ci_g5_premutation_recovery "$workspace"
           rmdir "$workspace"
 
   images:
