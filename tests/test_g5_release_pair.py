@@ -311,3 +311,40 @@ def test_secondary_creation_pins_explicit_oom_policy(monkeypatch):
                                 "secondary","10.1.1.2") == "a"*64
     assert "--oom-kill-disable=false" in calls[0]
     assert "--restart=no" in calls[0]
+
+@pytest.mark.parametrize("host,expected", [
+    ({"OomKillDisable": False}, "false"),
+    ({"OomKillDisable": True}, "true"),
+    ({"OomKillDisable": None}, "null"),
+    ({}, "absent"),
+    ({"OomKillDisable": 0}, "invalid-type"),
+    ({"OomKillDisable": "sensitive-value"}, "invalid-type"),
+    (None, "invalid-host-config"),
+])
+def test_oom_policy_diagnostic_classifies_without_exposing_raw_values(host, expected):
+    from ops.ci_g5_release_pair import _oom_policy_state, _require_explicit_oom_policy
+    assert _oom_policy_state(host) == expected
+    if expected == "false":
+        _require_explicit_oom_policy({"HostConfig": host})
+    else:
+        with pytest.raises(StateError, match=expected) as exc:
+            _require_explicit_oom_policy({"HostConfig": host})
+        assert "sensitive-value" not in str(exc.value)
+
+
+def test_oom_policy_transition_reports_only_safe_fields(capsys):
+    from types import SimpleNamespace
+    from ops.ci_g5_release_pair import _log_candidate_oom_transition
+    originals = {
+        "private-id": SimpleNamespace(
+            service="backend", host_config='{"OomKillDisable":false,"Env":"secret"}'
+        ),
+    }
+    rows = {"private-id": {"HostConfig": {"OomKillDisable": None, "Env": "secret"}}}
+    _log_candidate_oom_transition(originals, rows, "2")
+    output = capsys.readouterr().err
+    assert output == "candidate OOM policy service=backend cgroup_version=2 before=false after=null\n"
+    _log_candidate_oom_transition(originals, rows, "untrusted-mode")
+    output = capsys.readouterr().err
+    assert "cgroup_version=unknown" in output
+    assert "untrusted-mode" not in output
