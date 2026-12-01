@@ -583,8 +583,16 @@ class ExactSourceRecoveryPort(SourceRestorePort):
         self.pin.verify(identity, verified_fd)
         _require(self.inventory() == self.candidate, "candidate source drift")
         if self.scenario == "fd-mismatch":
-            with tempfile.TemporaryFile() as wrong:
-                self.pin.verify(identity, wrong.fileno())
+            # A linked, nonempty, private file reaches the exact inode check
+            # rather than being rejected earlier as an unsafe descriptor.
+            with tempfile.TemporaryDirectory(dir=self.request.backup_root) as private:
+                wrong_path = Path(private) / "wrong.dump"
+                fd = os.open(wrong_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.write(fd, b"PGDMPwrong-descriptor")
+                    self.pin.verify(identity, fd)
+                finally:
+                    os.close(fd)
         self.pin.verify(identity, verified_fd)
         with os.fdopen(os.dup(verified_fd), "rb") as stream:
             stream.seek(0)

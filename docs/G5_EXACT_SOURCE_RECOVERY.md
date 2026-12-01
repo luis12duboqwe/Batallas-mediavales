@@ -71,3 +71,7 @@ The maintainer must separately review and integrate any workflow invocation.
 ## Ajuste del control de reconstrucción
 
 El ensayo alojado 46536510756 alcanzó el testigo reconstruido y rechazó la igualdad byte a byte de evidencia interna pg_node_tree. La comparación #247 ya valida ambos árboles tipados y los literales fijos, sin requerir posiciones de parser iguales. Se mantiene igualdad exacta del catálogo completo, fingerprint del planner, filas, secuencias, ACL, dependencias e identidad; se exige forma de migración original en post-restore. La evidencia raw de la fuente sin mutar sigue siendo exacta. Nueva regresión y CI pendientes.
+
+## Evidencia alojada 1 de diciembre
+
+HEAD 379dab12efac8dbd2dbbc260c2345aab4b53e47c, Validation 46541139144 job 142279813436: success, restore-transaction-failure y postcommit-mismatch aprobados. Source/restored hash exacto e52c9d7b99f3ec455631eec44934ee7c0ad8ceb7765462cb3e80220d407ce12b en caso positivo; mismo contenedor/volumen/rol y escritores cerrados. fd-mismatch falló por descriptor temporal vacío y sin enlace, antes del control de identidad. Nuevo adversario usa archivo privado con enlace y contenido; no modifica PinnedBackup. Tres casos restantes pendientes. Codex agotó cuota de revisiones; no se certifica el PR.

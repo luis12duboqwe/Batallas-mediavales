@@ -442,3 +442,30 @@ def test_post_rebuild_requires_exact_catalog_and_migration_typed_shape():
     with pytest.raises(StateError, match="post-commit exact"):
         recovery.assert_exact_post_restore(_inventory(), changed, before, after,
                                            checker=checker, source_shape=True)
+
+
+def test_fd_mismatch_reaches_identity_gate_not_unsafe_descriptor(tmp_path):
+    from ops.ci_g5_multiwriter_lifecycle import PinnedBackup
+    host = tmp_path / "host"
+    backup = tmp_path / "backups"
+    host.mkdir(mode=0o700)
+    backup.mkdir(mode=0o700)
+    archive = backup / "source.dump"
+    archive.write_bytes(b"PGDMPsource")
+    archive.chmod(0o600)
+    wrong = backup / "wrong.dump"
+    wrong.write_bytes(b"PGDMPwrong-descriptor")
+    wrong.chmod(0o600)
+    request = PreparationRequest(str(host), str(backup), "fixture-op",
+                                 "a"*40, "b"*40, "fixture", "game_migration_ci")
+    receipt = BackupReceipt(str(archive), hashlib.sha256(archive.read_bytes()).hexdigest())
+    from ops.g5_cutover_state import Identity
+    identity = Identity(operation_id=request.operation_id, previous_sha=request.previous_sha,
+                        candidate_sha=request.candidate_sha, backup_sha256=receipt.sha256,
+                        backup_path=receipt.path, compose_project=request.compose_project,
+                        postgres_db=request.postgres_db)
+    with archive.open("rb") as original, wrong.open("rb") as other:
+        with PinnedBackup(request, receipt, original.fileno()) as pin:
+            pin.verify(identity, original.fileno())
+            with pytest.raises(StateError, match="backup descriptor identity changed"):
+                pin.verify(identity, other.fileno())
