@@ -155,6 +155,7 @@ def _reserve_payload_and_create(
                 models.Troop.unit_type.in_(list(reserved_troops)),
             )
             .with_for_update()
+            .populate_existing()
             .all()
         )
         by_type = {row.unit_type: row for row in rows}
@@ -242,6 +243,16 @@ def send_movement(
 ) -> models.Movement:
     """Validate, reserve and persist a player movement atomically."""
 
+    # SQLite ignores FOR UPDATE. Reserve its writer before reading the
+    # authoritative world, troop and hero state (also for direct callers).
+    origin_id, owner_id, world_id = origin_city.id, origin_city.owner_id, origin_city.world_id
+    reserve_dispatch_writer(db)
+    if db.get_bind().dialect.name == "sqlite":
+        origin_city = (db.query(models.City).filter_by(id=origin_id)
+                       .populate_existing().one_or_none())
+        if (origin_city is None or origin_city.owner_id != owner_id
+                or origin_city.world_id != world_id):
+            raise ValueError("Origin city ownership or world changed")
     world_lifecycle.require_world_open(db, origin_city.world_id)
     _validate_target_type(movement_type, target_city_id, target_oasis_id)
     normalized_troops = _normalize_troops(troops)
@@ -250,10 +261,13 @@ def send_movement(
         raise ValueError("Hero can only be assigned to attack movements")
 
     if target_city_id is not None:
-        target_city = target_city or (
+        if target_city is not None and target_city.id != target_city_id:
+            raise ValueError("Target city identity does not match requested target")
+        target_city = (
             db.query(models.City)
             .options(selectinload(models.City.owner))
             .filter(models.City.id == target_city_id)
+            .populate_existing()
             .first()
         )
         if not target_city:
@@ -264,7 +278,8 @@ def send_movement(
             raise ValueError("Origin and target city must be different")
         target_x, target_y = target_city.x, target_city.y
     else:
-        target_oasis = db.query(models.Oasis).filter(models.Oasis.id == target_oasis_id).first()
+        target_oasis = (db.query(models.Oasis).filter(models.Oasis.id == target_oasis_id)
+                        .populate_existing().first())
         if not target_oasis:
             raise ValueError("Target oasis not found")
         if target_oasis.world_id != origin_city.world_id:
@@ -738,6 +753,11 @@ def _reserve_movement_writer(db: Session) -> bool:
         db.execute(update(models.Movement).where(false()).values(id=models.Movement.id)
                    .execution_options(synchronize_session=False))
     return owned
+
+
+def reserve_dispatch_writer(db: Session) -> bool:
+    """Reserve the SQLite writer before dispatch authorization and validation."""
+    return _reserve_movement_writer(db)
 
 
 def _due_movement_query(db: Session, now, movement_ids=None):
