@@ -197,8 +197,7 @@ jobs:
         working-directory: batalla_medieval_frontend
         run: |
           npm ci
-          npm install --no-save --package-lock=false @playwright/test@1.55.0
-          npx playwright install --with-deps chromium
+          bash ../scripts/ci_install_playwright.sh chromium
       - name: Prepare E2E database
         run: |
           alembic -c batalla_medieval_backend/alembic.ini upgrade head
@@ -289,8 +288,7 @@ jobs:
         working-directory: batalla_medieval_frontend
         run: |
           npm ci
-          npm install --no-save --package-lock=false @playwright/test@1.55.0
-          npx playwright install --with-deps chromium
+          bash ../scripts/ci_install_playwright.sh chromium
       - name: Prepare G21/G22 database
         run: |
           alembic -c batalla_medieval_backend/alembic.ini upgrade head
@@ -425,6 +423,11 @@ jobs:
           chmod 700 "$workspace"
           python3 -m ops.ci_g5_multiwriter_lifecycle "$workspace"
           rmdir "$workspace"
+      - name: Diagnose PG15 session and role fence observations
+        timeout-minutes: 5
+        env:
+          CI: "true"
+        run: python3 -m ops.ci_g5_session_drain_diagnostics
       - name: Rehearse same-source multiwriter rollback with verified FD (partial G5)
         timeout-minutes: 25
         env:
@@ -487,6 +490,21 @@ jobs:
             python3 -m ops.ci_g5_multiwriter_commit "$scenario" "$workspace"
           done
           rmdir "$workspace"
+      - name: Rehearse exact same-source recovery and guarded failures
+        timeout-minutes: 40
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          docker pull postgres:15-alpine
+          docker pull nginx:1.28-alpine
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-exact-source.XXXXXX")"
+          chmod 700 "$workspace"
+          for scenario in success restore-transaction-failure postcommit-mismatch fd-mismatch wrong-predicate wrong-ddl; do
+            python3 -m ops.ci_g5_exact_source_recovery "$workspace" --scenario "$scenario"
+          done
+          # Expected fault cases retain fenced fixture evidence until runner disposal.
+          find "$workspace" -mindepth 1 -maxdepth 1 -type d -print
 
   images:
     name: Container images
