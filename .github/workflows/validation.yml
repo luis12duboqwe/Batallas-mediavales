@@ -425,6 +425,11 @@ jobs:
           chmod 700 "$workspace"
           python3 -m ops.ci_g5_multiwriter_lifecycle "$workspace"
           rmdir "$workspace"
+      - name: Diagnose PG15 session and role fence observations
+        timeout-minutes: 5
+        env:
+          CI: "true"
+        run: python3 -m ops.ci_g5_session_drain_diagnostics
       - name: Rehearse same-source multiwriter rollback with verified FD (partial G5)
         timeout-minutes: 25
         env:

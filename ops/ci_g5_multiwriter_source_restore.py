@@ -88,28 +88,37 @@ class SourceRestorePort:
     def stop_writers(self):
         self.prep.stop_writers()
 
+    def _observe_fence_failure(self):
+        # Diagnostic only: a fresh observation may differ from the original
+        # failed sample. Never retry or authorize continuation on its result.
+        try:
+            observation = diagnose(parse_snapshot(
+                self.prep.admin.sql(snapshot_sql(DATABASE)), DATABASE,
+            ))
+        except Exception:
+            observation = {
+                "status": "unavailable",
+                "blockers": ["read_only_observation_unavailable"],
+            }
+        try:
+            print("G5 PostgreSQL fence observation (after failure): "
+                  + json.dumps(observation, sort_keys=True), file=sys.stderr)
+        except OSError:
+            pass
+
     def verify_drain(self):
         try:
             return self.prep.verify_drain()
         except FenceError:
-            try:
-                observation = diagnose(parse_snapshot(
-                    self.prep.admin.sql(snapshot_sql(DATABASE)), DATABASE,
-                ))
-            except Exception:
-                observation = {
-                    "status": "unavailable",
-                    "blockers": ["read_only_observation_unavailable"],
-                }
-            try:
-                print("G5 PostgreSQL fence observation: "
-                      + json.dumps(observation, sort_keys=True), file=sys.stderr)
-            except OSError:
-                pass
+            self._observe_fence_failure()
             raise
 
     def check_source(self):
-        observed = observe_source(self.prep)
+        try:
+            observed = observe_source(self.prep)
+        except FenceError:
+            self._observe_fence_failure()
+            raise
         if self.source is None:
             self.source = observed
         else:

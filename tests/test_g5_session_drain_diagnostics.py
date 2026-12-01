@@ -306,3 +306,25 @@ def test_source_restore_reports_read_only_diagnostics_without_swallowing_fence_e
     assert len(sql_calls) == 1
     assert "pg_stat_activity" in sql_calls[0]
     assert "pg_terminate_backend" not in sql_calls[0]
+
+
+def test_source_identity_observation_preserves_original_fence_failure(monkeypatch, capsys):
+    from ops import ci_g5_multiwriter_source_restore as source
+    failure = FenceError("strict source fence rejected")
+    calls = []
+    def observe(prep):
+        calls.append("observe")
+        raise failure
+    def sql(statement):
+        calls.append(statement)
+        return payload(application_can_login=True)
+    monkeypatch.setattr(source, "observe_source", observe)
+    port = object.__new__(source.SourceRestorePort)
+    port.prep = SimpleNamespace(admin=SimpleNamespace(sql=sql))
+    with pytest.raises(FenceError) as error:
+        port.check_source()
+    assert error.value is failure
+    assert len(calls) == 2 and calls[0] == "observe"
+    assert "pg_stat_activity" in calls[1]
+    assert "pg_terminate_backend" not in calls[1]
+    assert '"application_role_can_login"' in capsys.readouterr().err
