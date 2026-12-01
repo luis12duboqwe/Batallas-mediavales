@@ -348,3 +348,70 @@ def test_oom_policy_transition_reports_only_safe_fields(capsys):
     output = capsys.readouterr().err
     assert "cgroup_version=unknown" in output
     assert "untrusted-mode" not in output
+
+@pytest.mark.parametrize("mode,status,expected", [
+    ("1", "created", False), ("1", "running", False),
+    ("1", "exited", False), ("2", "created", False),
+    ("2", "running", None), ("2", "exited", None),
+])
+def test_candidate_oom_projection_is_platform_and_state_specific(mode, status, expected):
+    from ops.ci_g5_actual_reopen import OriginalContainer
+    from ops.ci_g5_release_pair import _expected_candidate_original
+    row = _row(1, "backend")
+    row["HostConfig"]["OomKillDisable"] = False
+    row["HostConfig"]["Memory"] = 12345
+    original = OriginalContainer.capture(row, "pair-ci", "backend")
+    result = _expected_candidate_original(original, status, mode)
+    assert json.loads(result.host_config) == {"OomKillDisable": expected, "Memory": 12345}
+    assert json.loads(original.host_config)["OomKillDisable"] is False
+    assert result.identity == original.identity and result.config == original.config
+
+
+@pytest.mark.parametrize("mode,status", [("unknown", "running"), ("2", "paused")])
+def test_unknown_platform_or_state_rejected(mode, status):
+    from ops.ci_g5_actual_reopen import OriginalContainer
+    from ops.ci_g5_release_pair import _expected_candidate_original
+    row = _row(1, "backend")
+    row["HostConfig"]["OomKillDisable"] = False
+    with pytest.raises(StateError):
+        _expected_candidate_original(OriginalContainer.capture(row, "pair-ci", "backend"),
+                                     status, mode)
+
+
+@pytest.mark.parametrize("status,mode,observed,accepted", [
+    ("created", "2", False, True), ("created", "2", None, False),
+    ("running", "2", None, True), ("running", "2", False, False),
+    ("exited", "2", None, True), ("exited", "2", True, False),
+    ("running", "1", False, True), ("running", "1", None, False),
+    ("running", "2", "absent", False), ("running", "2", 0, False),
+])
+def test_raw_candidate_inventory_rejects_other_oom_transitions(status, mode, observed, accepted):
+    from ops.ci_g5_actual_reopen import OriginalContainer
+    from ops.ci_g5_release_pair import _expected_candidate_inventory
+    rows = _four(running=False)
+    for row in rows:
+        row["State"]["Status"] = "created"
+        row["HostConfig"]["OomKillDisable"] = False
+        row["HostConfig"]["Memory"] = 12345
+    staged = _validate_inventory("pair-ci", PREVIOUS_IMAGE, rows, running=False)
+    originals = {row["Id"]: OriginalContainer.capture(
+        row, "pair-ci", row["Config"]["Labels"]["com.docker.compose.service"]
+    ) for row in rows}
+    for row in rows:
+        row["State"].update(Status=status, Running=status == "running")
+        row["HostConfig"]["OomKillDisable"] = observed
+        if observed == "absent":
+            del row["HostConfig"]["OomKillDisable"]
+    raw = _validate_inventory("pair-ci", PREVIOUS_IMAGE, rows, running=status == "running")
+    projected = _expected_candidate_inventory(staged, originals, rows, mode)
+    assert (raw == projected) is accepted
+    if accepted:
+        rows[0]["HostConfig"]["Memory"] = 0
+        assert _validate_inventory("pair-ci", PREVIOUS_IMAGE, rows,
+                                   running=status == "running") != projected
+        rows[0]["HostConfig"]["Memory"] = 12345
+        rows[0]["Config"]["Env"] = ["UNEXPECTED=1"]
+        assert _validate_inventory("pair-ci", PREVIOUS_IMAGE, rows,
+                                   running=status == "running") != projected
+    assert all(json.loads(item.host_config)["OomKillDisable"] is False
+               for item in originals.values())
