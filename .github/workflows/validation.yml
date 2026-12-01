@@ -197,8 +197,7 @@ jobs:
         working-directory: batalla_medieval_frontend
         run: |
           npm ci
-          npm install --no-save --package-lock=false @playwright/test@1.55.0
-          npx playwright install --with-deps chromium
+          bash ../scripts/ci_install_playwright.sh chromium
       - name: Prepare E2E database
         run: |
           alembic -c batalla_medieval_backend/alembic.ini upgrade head
@@ -289,8 +288,7 @@ jobs:
         working-directory: batalla_medieval_frontend
         run: |
           npm ci
-          npm install --no-save --package-lock=false @playwright/test@1.55.0
-          npx playwright install --with-deps chromium
+          bash ../scripts/ci_install_playwright.sh chromium
       - name: Prepare G21/G22 database
         run: |
           alembic -c batalla_medieval_backend/alembic.ini upgrade head

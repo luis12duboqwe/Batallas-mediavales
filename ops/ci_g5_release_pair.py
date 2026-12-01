@@ -110,7 +110,20 @@ def _replica_drift(expected, actual):
                          "AutoRemove", "Runtime", "CgroupnsMode", "IpcMode",
                          "ShmSize", "MaskedPaths", "ReadonlyPaths", "SecurityOpt",
                          "ConsoleSize", "LogConfig", "Privileged", "CapAdd",
-                         "CapDrop", "Init", "Isolation", "Dns", "ExtraHosts"}),
+                         "CapDrop", "Init", "Isolation", "Dns", "ExtraHosts",
+                         "CgroupParent", "CpuShares", "Memory", "NanoCpus", "BlkioWeight",
+                         "BlkioWeightDevice", "BlkioDeviceReadBps", "BlkioDeviceWriteBps",
+                         "BlkioDeviceReadIOps", "BlkioDeviceWriteIOps", "CpuPeriod",
+                         "CpuQuota", "CpuRealtimePeriod", "CpuRealtimeRuntime", "CpusetCpus",
+                         "CpusetMems", "Devices", "DeviceCgroupRules", "DeviceRequests",
+                         "MemoryReservation", "MemorySwap", "MemorySwappiness", "OomKillDisable",
+                         "PidsLimit", "Ulimits", "CpuCount", "CpuPercent", "IOMaximumIOps",
+                         "IOMaximumBandwidth", "ContainerIDFile", "VolumeDriver", "VolumesFrom",
+                         "Cgroup", "GroupAdd", "Links", "OomScoreAdj", "PidMode",
+                         "PublishAllPorts", "ReadonlyRootfs", "DnsOptions", "DnsSearch",
+                         "UTSMode", "UsernsMode", "Sysctls", "Tmpfs", "StorageOpt",
+                         "Annotations", "KernelMemory", "KernelMemoryTCP", "SecurityOpt",
+                         "LogDriver", "Resources", "RuntimeArgs"}),
     ):
         old, new = json.loads(getattr(expected, name)), json.loads(getattr(actual, name))
         changed = {key for key in old.keys() | new.keys()
