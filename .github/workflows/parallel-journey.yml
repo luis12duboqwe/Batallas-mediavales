@@ -40,7 +40,6 @@ jobs:
         working-directory: batalla_medieval_frontend
         run: |
           npm ci
-          npm install --no-save --package-lock=false @playwright/test@1.55.0
-          npx playwright install --with-deps chromium
+          bash ../scripts/ci_install_playwright.sh chromium
       - name: Run all isolated player journeys
         run: bash scripts/run_parallel_journey_ci.sh
