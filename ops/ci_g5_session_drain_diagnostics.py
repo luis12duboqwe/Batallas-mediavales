@@ -332,6 +332,59 @@ def _pin_executor(snapshot: Snapshot, app_name: str) -> ExecutorPin:
     return ExecutorPin(matches[0].pid, DATABASE, MAINTENANCE_ROLE, app_name)
 
 
+def observe_owned_executor(admin: IsolatedAdmin, app_name: str):
+    """Keep the owned psql session open until its live identity is observed."""
+    if not re.fullmatch(r"g5_drain_diag_[0-9a-f]{32}", app_name):
+        raise DiagnosticError("invalid executor application identity")
+    statement = (
+        f"SELECT set_config('application_name','{app_name}',false);"
+        "CREATE TABLE public.drain_probe(id integer PRIMARY KEY);"
+        "INSERT INTO public.drain_probe VALUES (1);"
+        "SELECT pg_backend_pid();"
+    )
+    process = subprocess.Popen(
+        docker_command([
+            "exec", "-i", admin.container, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+            "-U", MAINTENANCE_ROLE, "-d", DATABASE, "-Atq",
+        ]),
+        env=docker_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
+    )
+    active_snapshot = None
+    pin = None
+    try:
+        process.stdin.write(statement + "\\n")
+        process.stdin.flush()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise DiagnosticError("maintenance executor exited before observation")
+            candidate = admin.snapshot()
+            if any(row.application_name == app_name for row in candidate.sessions):
+                active_snapshot = candidate
+                pin = _pin_executor(candidate, app_name)
+                break
+            time.sleep(0.05)
+        if pin is None:
+            raise DiagnosticError("maintenance executor observation timed out")
+        # The session is held by the open pipe, not a fixed SQL sleep.
+        stdout, _ = process.communicate(input="\\\\q\\n", timeout=15)
+        if process.returncode != 0:
+            raise DiagnosticError("synthetic maintenance executor failed")
+        pids = [int(line) for line in stdout.splitlines() if line.isdecimal()]
+        if pids != [pin.pid]:
+            raise DiagnosticError("maintenance executor pid evidence is ambiguous")
+        return active_snapshot, pin
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise DiagnosticError("synthetic maintenance executor handshake failed") from None
+    finally:
+        if process.poll() is None:
+            # Only terminate the Popen process we own; the isolated fixture is
+            # removed by its exact pinned identity in rehearse's finalizer.
+            process.kill()
+            process.communicate()
+
+
 def rehearse() -> dict:
     """Run synthetic DDL and adversarial observations in isolated PG15."""
     if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("CI") != "true"
@@ -361,44 +414,8 @@ def rehearse() -> dict:
             raise DiagnosticError("fenced baseline contains an unexpected blocker")
 
         app_name = "g5_drain_diag_" + uuid4().hex
-        statement = (
-            f"SELECT set_config('application_name','{app_name}',false);"
-            "SELECT pg_backend_pid();"
-            "CREATE TABLE public.drain_probe(id integer PRIMARY KEY);"
-            "INSERT INTO public.drain_probe VALUES (1);"
-            "SELECT pg_sleep(0.5);"
-        )
-        process = subprocess.Popen(
-            docker_command([
-                "exec", container_id, "psql", "-X", "-v", "ON_ERROR_STOP=1",
-                "-U", MAINTENANCE_ROLE, "-d", DATABASE, "-Atqc", statement,
-            ]),
-            env=docker_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        active_snapshot = None
-        pin = None
-        for _ in range(40):
-            candidate = admin.snapshot()
-            if any(row.application_name == app_name for row in candidate.sessions):
-                active_snapshot = candidate
-                pin = _pin_executor(candidate, app_name)
-                break
-            if process.poll() is not None:
-                break
-            time.sleep(0.025)
-        try:
-            stdout, _ = process.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
-            raise DiagnosticError("synthetic maintenance executor timed out") from None
-        if process.returncode != 0:
-            raise DiagnosticError("synthetic maintenance executor failed")
-        pids = [int(line) for line in stdout.splitlines() if line.isdecimal()]
-        if len(pids) != 1 or (pin is not None and pids[0] != pin.pid):
-            raise DiagnosticError("maintenance executor pid evidence is ambiguous")
-        pin = ExecutorPin(pids[0], DATABASE, MAINTENANCE_ROLE, app_name)
-        live = diagnose(active_snapshot, executor=pin) if active_snapshot else None
+        active_snapshot, pin = observe_owned_executor(admin, app_name)
+        live = diagnose(active_snapshot, executor=pin)
 
         after_exit = []
         for _ in range(4):

@@ -328,3 +328,35 @@ def test_source_identity_observation_preserves_original_fence_failure(monkeypatc
     assert "pg_stat_activity" in calls[1]
     assert "pg_terminate_backend" not in calls[1]
     assert '"application_role_can_login"' in capsys.readouterr().err
+
+
+def test_executor_handshake_holds_input_until_exact_observation(monkeypatch):
+    from types import SimpleNamespace
+    app_name = "g5_drain_diag_" + "a"*32
+    events = []
+    session = SimpleNamespace(application_name=app_name, role=MAINTENANCE_ROLE,
+                              backend_type="client backend", pid=42)
+    live = SimpleNamespace(sessions=[session])
+    class Process:
+        returncode = None
+        stdin = SimpleNamespace(write=lambda value: events.append(("write", value)),
+                                flush=lambda: events.append(("flush", None)))
+        def poll(self):
+            return self.returncode
+        def communicate(self, input=None, timeout=None):
+            events.append(("communicate", input))
+            self.returncode = 0
+            return ("42\n", "")
+        def kill(self):
+            pytest.fail("observed owned executor should exit normally")
+    process = Process()
+    monkeypatch.setattr(diagnostics.subprocess, "Popen", lambda *a, **k: process)
+    def snapshot():
+        events.append(("snapshot", None))
+        assert process.returncode is None
+        return live
+    observed, pin = diagnostics.observe_owned_executor(
+        SimpleNamespace(container="a"*64, snapshot=snapshot), app_name)
+    assert observed is live and pin.pid == 42
+    assert [entry[0] for entry in events] == ["write", "flush", "snapshot", "communicate"]
+    assert events[-1][1] == "\\q\n"

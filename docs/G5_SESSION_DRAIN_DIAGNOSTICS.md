@@ -74,3 +74,7 @@ RUNNER_ENVIRONMENT=github-hosted \
 Su resultado describe solo el contenedor desechable y no certifica el runner,
 el coordinador, los escritores privilegiados externos ni la causa histórica.
 La integración en CI hospedado requiere revisión del mantenedor.
+
+## Sincronización del ejecutor observado
+
+P2 4760266710: se reemplaza la espera fija de 500 ms por un psql con stdin abierto, observación de PID/rol/aplicación y salida explícita tras el reconocimiento. Tiempo acotado, cancelación solo del Popen propio, diagnóstico no autoriza continuación ni cambia la barrera. Nueva regresión y CI pendientes.
