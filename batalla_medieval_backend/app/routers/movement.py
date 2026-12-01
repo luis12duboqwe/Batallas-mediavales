@@ -23,6 +23,9 @@ def create_movement(
     """Create a movement; world simulation remains worker-only."""
 
     anticheat.enforce_action_rate_limit(db, current_user, "movement.create")
+    # On SQLite the writer reservation must precede ownership, world and
+    # protection checks; the rate-limit helper commits its own transaction.
+    movement.reserve_dispatch_writer(db)
     try:
         world_lifecycle.require_world_open(db, payload.world_id, lock=True)
     except ValueError as exc:
