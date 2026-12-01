@@ -8,6 +8,8 @@ import math
 from datetime import timedelta
 from typing import Any, Dict, List
 
+from sqlalchemy import false, update
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session, selectinload
 
 from .. import models
@@ -713,21 +715,34 @@ def _run_resolution_effect(db: Session, effect: dict[str, Any]) -> None:
             anticheat.check_spy_result(db, user, effect["success_chance"], effect["success"])
 
 
-def resolve_due_movements(db: Session) -> List[models.Movement]:
-    """Resolve each due movement exactly once inside the worker transaction."""
+def _reserve_movement_writer(db: Session) -> bool:
+    """Reserve SQLite's writer before claiming due movements or settling cities."""
+    bind = db.get_bind()
+    if bind.dialect.name != "sqlite":
+        return False
+    pending = db.new.union(db.deleted).union(
+        obj for obj in db.dirty if db.is_modified(obj)
+    )
+    if any(isinstance(obj, (models.City, models.Troop, models.Building,
+                            models.Movement, models.Hero, models.Oasis, models.World))
+           for obj in pending):
+        raise RuntimeError("Pending movement economy changes must be resolved by the caller")
+    transaction = db.get_transaction()
+    external = isinstance(bind, Connection) and bind.in_transaction()
+    connection = db.connection()
+    owned = (not connection.connection.driver_connection.in_transaction
+             and not (db.new or db.dirty or db.deleted)
+             and not external
+             and (transaction is None or transaction.origin.name == "AUTOBEGIN"))
+    with db.no_autoflush:
+        db.execute(update(models.Movement).where(false()).values(id=models.Movement.id)
+                   .execution_options(synchronize_session=False))
+    return owned
 
-    now = utc_now()
-    movements = (
+
+def _due_movement_query(db: Session, now, movement_ids=None):
+    query = (
         db.query(models.Movement)
-        .options(
-            selectinload(models.Movement.hero).selectinload(models.Hero.items).selectinload(models.HeroItem.template),
-            selectinload(models.Movement.origin_city).selectinload(models.City.owner),
-            selectinload(models.Movement.origin_city).selectinload(models.City.buildings),
-            selectinload(models.Movement.target_city).selectinload(models.City.owner).selectinload(models.User.heroes).selectinload(models.Hero.items).selectinload(models.HeroItem.template),
-            selectinload(models.Movement.target_city).selectinload(models.City.troops),
-            selectinload(models.Movement.target_city).selectinload(models.City.buildings),
-            selectinload(models.Movement.target_oasis),
-        )
         .filter(
             models.Movement.arrival_time <= now,
             models.Movement.status == "ongoing",
@@ -737,8 +752,40 @@ def resolve_due_movements(db: Session) -> List[models.Movement]:
         )
         .order_by(models.Movement.id.asc())
         .with_for_update(skip_locked=True)
-        .all()
     )
+    if movement_ids is not None:
+        query = query.filter(models.Movement.id.in_(movement_ids))
+    return query
+
+
+def _claim_due_movements(db: Session, now, movement_ids=None, *, load_details=False):
+    query = _due_movement_query(db, now, movement_ids)
+    if db.get_bind().dialect.name == "sqlite":
+        with db.no_autoflush:
+            if query.with_entities(models.Movement.id).first() is None:
+                return []
+    owned = _reserve_movement_writer(db)
+    query = query.populate_existing()
+    if load_details:
+        query = query.options(
+            selectinload(models.Movement.hero).selectinload(models.Hero.items).selectinload(models.HeroItem.template),
+            selectinload(models.Movement.origin_city).selectinload(models.City.owner),
+            selectinload(models.Movement.origin_city).selectinload(models.City.buildings),
+            selectinload(models.Movement.target_city).selectinload(models.City.owner).selectinload(models.User.heroes).selectinload(models.Hero.items).selectinload(models.HeroItem.template),
+            selectinload(models.Movement.target_city).selectinload(models.City.troops),
+            selectinload(models.Movement.target_city).selectinload(models.City.buildings),
+            selectinload(models.Movement.target_oasis),
+        )
+    rows = query.all()
+    if not rows and owned:
+        db.rollback()
+    return rows
+
+
+def resolve_due_movements(db: Session, *, now=None, movement_ids=None) -> List[models.Movement]:
+    """Resolve only the claimed due movements; settle and credit atomically."""
+    now = now or utc_now()
+    movements = _claim_due_movements(db, now, movement_ids, load_details=True)
     if not movements:
         return []
 
@@ -765,6 +812,10 @@ def resolve_due_movements(db: Session) -> List[models.Movement]:
         if should_complete:
             movement.status = "completed"
         db.add(movement)
+        # Later movements may refresh a previously credited city with
+        # populate_existing(). Keep every increment visible within this
+        # transaction even when the session has autoflush=False.
+        db.flush()
 
     db.commit()
 
