@@ -79,3 +79,9 @@ HEAD 379dab12efac8dbd2dbbc260c2345aab4b53e47c, Validation 46541139144 job 142279
 ## Evidencia de rechazo en la misma consulta
 
 Validation 46747114552, job 142999800887: restauración exacta positiva y fallo transaccional aprobados. El escenario siguiente rechazó el fence; diagnóstico posterior indicó cero sesiones, limit=0, NOLOGIN y sin prepared xacts. No demuestra la causa original. Se añade adaptador exclusivo SourceRestorePort que ejecuta la expresión CASE original sin modificación, junto a snapshot sanitizado en la misma consulta, y devuelve el mismo escalar; cero sigue rechazado, sin reintentos o terminación. Tres regresiones. La barrera no se debilita y la causa sigue pendiente de evidencia.
+
+## Observación de concurrencia interna de PostgreSQL (2026-12-01)
+
+La ejecución 46765779608 (job 143065947165, HEAD e2db5d0a49a56c317ad304beb0f536f849d18c83) identificó en la misma sentencia que rechazó el fence un `autovacuum worker` activo, no una sesión del ejecutor. Una muestra posterior sin sesiones no autoriza continuar. El laboratorio desechable de recuperación de la fuente inicia PG15 con `autovacuum=off` y comprueba el ajuste antes de crear la base; los ensayos multiwriter sin recuperación mantienen su configuración normal. No se modifica el fence, no se reintenta tras su rechazo ni se excluye ninguna clase de sesión. PostgreSQL puede ejecutar vacuum de emergencia incluso con el ajuste deshabilitado; se rechaza también.
+
+Este control experimental separa la reconstrucción exacta del trabajo de mantenimiento interno del motor. **No demuestra que una instalación real con autovacuum habilitado pueda completar el corte de forma segura.** Antes de G5 debe definirse y probarse una política operativa de mantenimiento y drenaje verificable; no desactivar autovacuum en staging ni producción como consecuencia de este ensayo. No se ha autorizado ninguna reapertura ni despliegue.
