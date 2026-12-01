@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
 from ops.ci_g5_actual_migration import ADMIN, DATABASE
 from ops.ci_g5_actual_multiwriter import Preparation, probe
@@ -25,6 +26,8 @@ from ops.g5_adoption_observer import _schema_fingerprint
 from ops.g5_cutover_lifecycle import G5Lifecycle, MigrationRejected, RecoveryRequired
 from ops.g5_cutover_prepare import BackupReceipt
 from ops.g5_cutover_state import CutoverStore, Phase, StateError
+from ops.g5_pg15_writer_fence import FenceError
+from ops.ci_g5_session_drain_diagnostics import diagnose, parse_snapshot, snapshot_sql
 
 
 def expect(ok, message):
@@ -85,11 +88,37 @@ class SourceRestorePort:
     def stop_writers(self):
         self.prep.stop_writers()
 
+    def _observe_fence_failure(self):
+        # Diagnostic only: a fresh observation may differ from the original
+        # failed sample. Never retry or authorize continuation on its result.
+        try:
+            observation = diagnose(parse_snapshot(
+                self.prep.admin.sql(snapshot_sql(DATABASE)), DATABASE,
+            ))
+        except Exception:
+            observation = {
+                "status": "unavailable",
+                "blockers": ["read_only_observation_unavailable"],
+            }
+        try:
+            print("G5 PostgreSQL fence observation (after failure): "
+                  + json.dumps(observation, sort_keys=True), file=sys.stderr)
+        except OSError:
+            pass
+
     def verify_drain(self):
-        return self.prep.verify_drain()
+        try:
+            return self.prep.verify_drain()
+        except FenceError:
+            self._observe_fence_failure()
+            raise
 
     def check_source(self):
-        observed = observe_source(self.prep)
+        try:
+            observed = observe_source(self.prep)
+        except FenceError:
+            self._observe_fence_failure()
+            raise
         if self.source is None:
             self.source = observed
         else:
