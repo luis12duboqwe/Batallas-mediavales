@@ -334,7 +334,7 @@ def test_executor_handshake_holds_input_until_exact_observation(monkeypatch):
     from types import SimpleNamespace
     app_name = "g5_drain_diag_" + "a"*32
     events = []
-    session = SimpleNamespace(application_name=app_name, role=MAINTENANCE_ROLE,
+    session = SimpleNamespace(application_name=app_name, role=diagnostics.MAINTENANCE_ROLE,
                               backend_type="client backend", pid=42)
     live = SimpleNamespace(sessions=[session])
     class Process:

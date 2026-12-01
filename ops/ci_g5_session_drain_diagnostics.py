@@ -353,7 +353,7 @@ def observe_owned_executor(admin: IsolatedAdmin, app_name: str):
     active_snapshot = None
     pin = None
     try:
-        process.stdin.write(statement + "\\n")
+        process.stdin.write(statement + "\n")
         process.stdin.flush()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -368,7 +368,7 @@ def observe_owned_executor(admin: IsolatedAdmin, app_name: str):
         if pin is None:
             raise DiagnosticError("maintenance executor observation timed out")
         # The session is held by the open pipe, not a fixed SQL sleep.
-        stdout, _ = process.communicate(input="\\\\q\\n", timeout=15)
+        stdout, _ = process.communicate(input="\\q\n", timeout=15)
         if process.returncode != 0:
             raise DiagnosticError("synthetic maintenance executor failed")
         pids = [int(line) for line in stdout.splitlines() if line.isdecimal()]
