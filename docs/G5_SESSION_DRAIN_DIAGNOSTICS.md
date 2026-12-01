@@ -32,7 +32,21 @@ El muestreo posterior al cierre solo caracteriza el teardown; **no** es un
 reintento ni permite continuar una recuperación. Un estado no limpio debe
 seguir bloqueando el gate estricto. No se añadió espera, reconexión,
 terminación de sesiones, cambio al fence compartido ni modificación de
-`SourceRestorePort`.
+la lógica del fence.
+
+En el fixture `SourceRestorePort`, si `verify_drain` lanza el `FenceError`
+estricto, se ejecuta una observación `SELECT` de solo lectura y sanitizada;
+después se vuelve a lanzar el mismo error. Si la observación no puede
+validarse, solo se registra `read_only_observation_unavailable`. Esta
+observación no sustituye ni vuelve a intentar la verificación fallida.
+
+Cada operación Docker usa explícitamente
+`--host unix:///var/run/docker.sock` con variables `DOCKER_*` retiradas del
+entorno. El harness valida el ID completo devuelto, verifica la etiqueta de
+propiedad, `NetworkMode=none` y ausencia de puertos publicados antes de
+conectar. Si el resultado de `docker run` es incierto, no intenta borrar por
+nombre. La limpieza solo inspecciona y elimina el ID completo fijado cuando
+la etiqueta de propiedad vuelve a coincidir.
 
 ## Evidencia del fallo previo y límites
 

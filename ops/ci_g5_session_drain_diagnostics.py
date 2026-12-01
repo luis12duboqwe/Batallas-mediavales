@@ -16,7 +16,10 @@ DATABASE = "game_migration_ci"
 APPLICATION_ROLE = "game_app"
 MAINTENANCE_ROLE = "postgres"
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+CONTAINER_ID = re.compile(r"[0-9a-f]{64}\Z")
+OWNER_LABEL = re.compile(r"bm-g5-session-drain-[0-9a-f]{32}\Z")
 SAFE_ROLE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]{0,62}\Z")
+DOCKER_SOCKET = "unix:///var/run/docker.sock"
 STATES = {
     "active", "idle", "idle in transaction", "idle in transaction (aborted)",
     "fastpath function call", "disabled",
@@ -212,19 +215,89 @@ def snapshot_sql(database: str = DATABASE) -> str:
 
 
 def _run(args: list[str], *, timeout: int = 45, check: bool = True):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+    result = subprocess.run(
+        docker_command(args), env=docker_env(), capture_output=True, text=True,
+        timeout=timeout, check=False,
+    )
     if check and result.returncode:
         raise DiagnosticError(f"isolated PG15 command returned {result.returncode}")
     return result
 
 
+def docker_command(args: list[str]) -> list[str]:
+    return ["docker", "--host", DOCKER_SOCKET, *args]
+
+
+def docker_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in tuple(env):
+        if key.startswith("DOCKER_"):
+            env.pop(key)
+    return env
+
+
+def validate_container_id(value: str) -> str:
+    container_id = value.strip()
+    if not CONTAINER_ID.fullmatch(container_id):
+        raise DiagnosticError("Docker did not return a full container identity")
+    return container_id
+
+
+def _inspect_fields(payload: str, container_id: str, owner_label: str) -> tuple[dict, dict, dict]:
+    validate_container_id(container_id)
+    if not OWNER_LABEL.fullmatch(owner_label):
+        raise DiagnosticError("unsafe diagnostic owner label")
+    try:
+        rows = json.loads(payload)
+    except (TypeError, json.JSONDecodeError):
+        raise DiagnosticError("Docker container inspection is invalid") from None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise DiagnosticError("Docker container inspection is ambiguous")
+    row = rows[0]
+    config = row.get("Config")
+    host = row.get("HostConfig")
+    labels = config.get("Labels") if isinstance(config, dict) else None
+    if (row.get("Id") != container_id or not isinstance(labels, dict)
+            or labels.get("medievol.g5.session-drain") != owner_label):
+        raise DiagnosticError("Docker container ownership identity changed")
+    if not isinstance(host, dict):
+        raise DiagnosticError("Docker container isolation evidence is missing")
+    return row, host, labels
+
+
+def validate_container_inspect(payload: str, container_id: str, owner_label: str) -> None:
+    _, host, _ = _inspect_fields(payload, container_id, owner_label)
+    if host.get("NetworkMode") != "none":
+        raise DiagnosticError("diagnostic container is not isolated from networks")
+    if host.get("PortBindings") not in (None, {}):
+        raise DiagnosticError("diagnostic container has published ports")
+
+
+def cleanup_owned_container(container_id: str, owner_label: str) -> bool:
+    """Remove only the exact pinned container with its original unique label."""
+    validate_container_id(container_id)
+    if not OWNER_LABEL.fullmatch(owner_label):
+        raise DiagnosticError("unsafe diagnostic owner label")
+    inspected = _run(["inspect", "--type", "container", container_id], check=False)
+    if inspected.returncode != 0:
+        return False
+    try:
+        _inspect_fields(inspected.stdout, container_id, owner_label)
+    except DiagnosticError:
+        return False
+    removed = _run(["rm", "-f", container_id], check=False)
+    return removed.returncode == 0
+
+
 class IsolatedAdmin:
     def __init__(self, container: str):
+        if not CONTAINER_ID.fullmatch(container):
+            raise DiagnosticError("unsafe pinned container identity")
         self.container = container
 
     def sql(self, statement: str, database: str = "postgres") -> str:
         return _run([
-            "docker", "exec", self.container, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+            "exec", self.container, "psql", "-X", "-v", "ON_ERROR_STOP=1",
             "-U", MAINTENANCE_ROLE, "-d", database, "-Atqc", statement,
         ]).stdout.strip()
 
@@ -235,11 +308,11 @@ class IsolatedAdmin:
 def _wait_for_postmaster(admin: IsolatedAdmin) -> None:
     for _ in range(80):
         ready = _run(
-            ["docker", "exec", admin.container, "pg_isready", "-U", MAINTENANCE_ROLE],
+            ["exec", admin.container, "pg_isready", "-U", MAINTENANCE_ROLE],
             check=False,
         )
         final = _run([
-            "docker", "exec", admin.container, "psql", "-X", "-U", MAINTENANCE_ROLE,
+            "exec", admin.container, "psql", "-X", "-U", MAINTENANCE_ROLE,
             "-d", "postgres", "-Atqc", "SHOW listen_addresses;",
         ], check=False) if ready.returncode == 0 else None
         if final is not None and final.returncode == 0 and final.stdout.strip() == "*":
@@ -261,18 +334,23 @@ def _pin_executor(snapshot: Snapshot, app_name: str) -> ExecutorPin:
 
 def rehearse() -> dict:
     """Run synthetic DDL and adversarial observations in isolated PG15."""
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("CI") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        raise DiagnosticError("PG15 session diagnostics require GitHub-hosted CI")
     project = "bm-g5-session-drain-" + uuid4().hex
-    container = "bm-g5-session-drain-" + uuid4().hex[:12]
-    cleanup_needed = False
+    owner_label = project
+    container_id = None
     try:
-        cleanup_needed = True
-        _run([
-            "docker", "run", "--rm", "-d", "--network", "none", "--name", container,
-            "--label", "medievol.g5.session-drain=" + project,
+        launched = _run([
+            "run", "--rm", "-d", "--network", "none",
+            "--label", "medievol.g5.session-drain=" + owner_label,
             "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
             "postgres:15-alpine", "-c", "max_prepared_transactions=4",
         ], timeout=90)
-        admin = IsolatedAdmin(container)
+        container_id = validate_container_id(launched.stdout)
+        inspected = _run(["inspect", "--type", "container", container_id])
+        validate_container_inspect(inspected.stdout, container_id, owner_label)
+        admin = IsolatedAdmin(container_id)
         _wait_for_postmaster(admin)
         admin.sql(f"CREATE ROLE {APPLICATION_ROLE} LOGIN NOINHERIT;")
         admin.sql(f"CREATE DATABASE {DATABASE};")
@@ -290,10 +368,13 @@ def rehearse() -> dict:
             "INSERT INTO public.drain_probe VALUES (1);"
             "SELECT pg_sleep(0.5);"
         )
-        process = subprocess.Popen([
-            "docker", "exec", container, "psql", "-X", "-v", "ON_ERROR_STOP=1",
-            "-U", MAINTENANCE_ROLE, "-d", DATABASE, "-Atqc", statement,
-        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process = subprocess.Popen(
+            docker_command([
+                "exec", container_id, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+                "-U", MAINTENANCE_ROLE, "-d", DATABASE, "-Atqc", statement,
+            ]),
+            env=docker_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         active_snapshot = None
         pin = None
         for _ in range(40):
@@ -365,8 +446,8 @@ def rehearse() -> dict:
             "strict_fence_changed": False,
         }
     finally:
-        if cleanup_needed:
-            _run(["docker", "rm", "-f", container], check=False)
+        if container_id is not None:
+            cleanup_owned_container(container_id, owner_label)
 
 
 def main() -> int:
