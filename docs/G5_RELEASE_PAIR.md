@@ -94,3 +94,7 @@ Job 142280041040 llegó a la prueba HTTP y falló respuesta inválida. Las llama
 ## Reclosure e integridad de escrituras
 
 CI 46721914288 llegó a la reapertura, pero la excepción genérica de reclosure ocultó el paso fallido. Se emiten etiquetas fijas y clases de error sin datos sensibles, se desactivan todas las políticas antes de parar y se conservan controles. La evidencia postcommit ahora exige usuario secundario verificado con ciudad en mundo correcto y resultado exacto de la cola/level, no solo warehouse>0. Tres regresiones añadidas; causa histórica todavía no confirmada.
+
+## Diagnóstico de identidad durante inicio
+
+Validation 46735238769, job 142957201469: candidate-start StateError y candidate.inventory StateError durante reclosure. No se identifica aún la propiedad alterada. Se añade diagnóstico de categorías y nombres de campos permitidos, nunca valores de configuración, argumentos o credenciales. Se preserva la comparación exacta y el cierre. Regresión para evitar filtración de campos no reconocidos. CI nuevo pendiente.

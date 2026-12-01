@@ -275,3 +275,19 @@ def test_committed_pair_proves_exact_secondary_user_and_worker_queue(verified, w
     assert "u.is_verified" in seen[0] and "c.world_id=7" in seen[0]
     if verified == "1":
         assert "building_queue WHERE id=12" in seen[1] and "b.level=3" in seen[1]
+
+
+def test_replica_drift_reports_only_fixed_field_names():
+    from ops.ci_g5_actual_reopen import OriginalContainer
+    from ops.ci_g5_release_pair import _replica_drift
+    row = _row(1, "backend")
+    original = OriginalContainer.capture(row, "pair-ci", "backend")
+    changed = json.loads(json.dumps(row))
+    changed["Config"]["Env"] = ["SENSITIVE=must-not-appear"]
+    changed["Config"]["untrusted-field-name"] = "hidden"
+    changed["HostConfig"]["NetworkMode"] = "other"
+    actual = OriginalContainer.capture(changed, "pair-ci", "backend")
+    assert _replica_drift(original, original) == []
+    assert _replica_drift(original, actual) == [
+        "config.Env", "config.other", "host_config.NetworkMode"
+    ]

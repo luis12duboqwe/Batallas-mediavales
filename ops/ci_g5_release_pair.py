@@ -94,6 +94,33 @@ def _require_retained_writes(previously_verified, probe):
     return previously_verified
 
 
+def _replica_drift(expected, actual):
+    """Report fixed field names, never values, credentials or Docker payloads."""
+    result = []
+    for name in ("identity", "image", "service", "policy_name",
+                 "policy_maximum_retry_count"):
+        if getattr(expected, name) != getattr(actual, name):
+            result.append(name)
+    for name, allowed in (
+        ("config", {"Hostname", "Domainname", "User", "AttachStdin", "AttachStdout",
+                    "AttachStderr", "ExposedPorts", "Tty", "OpenStdin", "StdinOnce",
+                    "Env", "Cmd", "Image", "Volumes", "WorkingDir", "Entrypoint",
+                    "Labels", "StopSignal", "Healthcheck", "MacAddress"}),
+        ("host_config", {"Binds", "Mounts", "NetworkMode", "PortBindings",
+                         "AutoRemove", "Runtime", "CgroupnsMode", "IpcMode",
+                         "ShmSize", "MaskedPaths", "ReadonlyPaths", "SecurityOpt",
+                         "ConsoleSize", "LogConfig", "Privileged", "CapAdd",
+                         "CapDrop", "Init", "Isolation", "Dns", "ExtraHosts"}),
+    ):
+        old, new = json.loads(getattr(expected, name)), json.loads(getattr(actual, name))
+        changed = {key for key in old.keys() | new.keys()
+                   if key not in old or key not in new or old[key] != new[key]}
+        result.extend(name + "." + key for key in sorted(changed & allowed))
+        if changed - allowed:
+            result.append(name + ".other")
+    return result
+
+
 def _validate_inventory(project, image_id, rows, *, running):
     if (not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", project)
             or not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id)
@@ -585,6 +612,15 @@ class PairTransitionPort(transition.TransitionPort):
         else:
             raise StateError("candidate 2+2 replicas are in a mixed state")
         if live != self.candidate_receipt_payload["inventory"]:
+            for row in rows:
+                cid = row["Id"]
+                original = self.candidate_originals[cid]
+                actual = OriginalContainer.capture(row, self.project + "-candidate",
+                                                   original.service)
+                drift = _replica_drift(original, actual)
+                if drift:
+                    print("candidate inventory drift service=" + original.service
+                          + " fields=" + ",".join(drift), file=sys.stderr)
             raise StateError("candidate replica inventory changed")
 
     def verify_candidate_readonly(self, identity):
@@ -645,15 +681,23 @@ class PairTransitionPort(transition.TransitionPort):
         actual = OriginalContainer.capture(row, self.project + "-candidate", service)
         state = row.get("State", {})
         networks = row.get("NetworkSettings", {}).get("Networks")
-        if (actual.identity != expected.identity or actual.image != expected.image
-                or actual.config != expected.config or actual.host_config != expected.host_config
-                or actual.policy_name != "no" or actual.policy_maximum_retry_count != 0
-                or row.get("HostConfig", {}).get("PortBindings") not in (None, {})
-                or row.get("HostConfig", {}).get("NetworkMode") != self.project
-                or not isinstance(networks, dict) or set(networks) != {self.project}
-                or networks[self.project].get("NetworkID") != self.network_id
-                or state.get("Running") is not True or state.get("Paused") is not False
-                or state.get("Restarting") is not False):
+        failures = _replica_drift(expected, actual)
+        if actual.policy_name != "no" or actual.policy_maximum_retry_count != 0:
+            failures.append("restart-policy")
+        if row.get("HostConfig", {}).get("PortBindings") not in (None, {}):
+            failures.append("port-bindings")
+        if row.get("HostConfig", {}).get("NetworkMode") != self.project:
+            failures.append("network-mode")
+        if (not isinstance(networks, dict) or set(networks) != {self.project}
+                or not isinstance(networks.get(self.project), dict)
+                or networks[self.project].get("NetworkID") != self.network_id):
+            failures.append("network-id")
+        if (state.get("Running") is not True or state.get("Paused") is not False
+                or state.get("Restarting") is not False or state.get("Status") != "running"):
+            failures.append("runtime-state")
+        if failures:
+            print("candidate start verification service=" + service
+                  + " fields=" + ",".join(failures), file=sys.stderr)
             raise StateError("candidate replica identity or runtime changed")
         return True
 
