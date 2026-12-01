@@ -252,3 +252,26 @@ def test_direct_secondary_backend_uses_port_and_native_routes(monkeypatch):
     assert '"/auth/token"' in script and '"/api/auth/token"' not in script
     with pytest.raises(StateError, match="invalid direct"):
         pair._direct_backend_call(PREVIOUS_IMAGE, "fixture", "untrusted", "login", {})
+
+
+@pytest.mark.parametrize("verified,worker,expected", [
+    ("1","1",True), ("0","1",False), ("1","0",False),
+])
+def test_committed_pair_proves_exact_secondary_user_and_worker_queue(verified, worker, expected):
+    from types import SimpleNamespace
+    from ops import ci_g5_release_pair as pair
+    seen = []
+    results = iter([verified,worker])
+    def sql(statement, database):
+        seen.append(statement)
+        return next(results)
+    port = object.__new__(pair.PairTransitionPort)
+    port.candidate_secondary_user = "g5_fixture"
+    port.player_worker_verified = True
+    port._candidate_queue = (12,3)
+    port.user_id, port.world_id = 5,7
+    port.admin = SimpleNamespace(sql=sql)
+    assert port._candidate_writes_persisted() is expected
+    assert "u.is_verified" in seen[0] and "c.world_id=7" in seen[0]
+    if verified == "1":
+        assert "building_queue WHERE id=12" in seen[1] and "b.level=3" in seen[1]

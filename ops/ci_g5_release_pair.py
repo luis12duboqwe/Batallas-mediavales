@@ -386,6 +386,8 @@ class PairTransitionPort(transition.TransitionPort):
         self.candidate_receipt_payload = None
         self.candidate_secondary_user = None
         self._postcommit_write_proof = False
+        self._candidate_queue = None
+        self._reopen_stage = "before-reopen"
 
         old_image = self.images["previous"]
         second_backend = _pair_container(
@@ -656,6 +658,7 @@ class PairTransitionPort(transition.TransitionPort):
         return True
 
     def _reopen_candidate(self, identity):
+        self._reopen_stage = "closed-barrier"
         self.evidence.append("candidate_2x2_reopen_started")
         self.verify_drain()
         self._require_release_receipt(identity)
@@ -670,6 +673,7 @@ class PairTransitionPort(transition.TransitionPort):
             if row.get("State", {}).get("Status") != "created":
                 raise StateError("secondary candidate started before COMMITTED")
 
+        self._reopen_stage = "sql-reopen"
         self.admin.execute_committed(
             f'ALTER DATABASE "{transition.DATABASE}" CONNECTION LIMIT '
             f'{self.original_db.connection_limit};'
@@ -690,6 +694,7 @@ class PairTransitionPort(transition.TransitionPort):
         else:
             scenario = None
         try:
+            self._reopen_stage = "candidate-start"
             for cid in (self.candidate_id, self.candidate_worker, *self.candidate_pair):
                 if transition._container(cid)["State"].get("Running") is not True:
                     transition.run(["start", cid])
@@ -715,6 +720,7 @@ class PairTransitionPort(transition.TransitionPort):
             if any(transition._container(cid)["State"].get("Running") is not False
                    for cid in self.previous_pair):
                 raise StateError("historical release was restarted during replacement")
+            self._reopen_stage = "edge-route"
             self._route_nginx_to_candidate()
             transition._require_inventory(self.admin, self.evidence, fenced=False)
             self._open_edge()
@@ -725,16 +731,24 @@ class PairTransitionPort(transition.TransitionPort):
                 self.images["candidate"], self.project, self.nginx_address,
                 "socket", {"token": self.access_token, "user": self.user_id},
             )
+            self._reopen_stage = "secondary-backend"
             self._prove_second_candidate_backend()
+            self._reopen_stage = "secondary-worker"
             secondary_worker = next(
                 cid for cid, service in self.candidate_pair.items() if service == "worker"
             )
             primary_worker = self.candidate_worker
             transition.run(["pause", primary_worker])
             try:
-                self._prove_player_and_worker()
+                queue_id, level = transition._prove_queue(
+                    self.images["candidate"], self.project, self.nginx_address,
+                    self.admin, self.user_id, self.world_id, self.access_token,
+                )
+                self._candidate_queue = (queue_id, level)
+                self.player_worker_verified = True
             finally:
                 transition.run(["unpause", primary_worker])
+            self._reopen_stage = "committed-write-verification"
             self._postcommit_write_proof = self._candidate_writes_persisted()
             if not self._postcommit_write_proof:
                 raise StateError("postcommit candidate writes were not durable")
@@ -745,7 +759,9 @@ class PairTransitionPort(transition.TransitionPort):
                 ),
                 secondary_worker=secondary_worker,
             )
+            self._reopen_stage = "final-inventory"
             transition._require_inventory(self.admin, self.evidence, fenced=False)
+            self._reopen_stage = "verified"
         finally:
             if scenario is not None:
                 self.scenario = scenario
@@ -794,62 +810,75 @@ class PairTransitionPort(transition.TransitionPort):
     def _candidate_writes_persisted(self):
         if not self.candidate_secondary_user or not self.player_worker_verified:
             return False
+        evidence = self._candidate_queue
+        if (not isinstance(evidence, tuple) or len(evidence) != 2
+                or any(type(value) is not int or value <= 0 for value in evidence)):
+            return False
+        queue_id, level = evidence
         if self.admin.sql(
-                f"SELECT count(*) FROM users WHERE username='{self.candidate_secondary_user}';",
-                transition.DATABASE,
+                f"SELECT count(*) FROM users u JOIN cities c ON c.owner_id=u.id "
+                f"WHERE u.username='{self.candidate_secondary_user}' AND u.is_verified "
+                f"AND c.world_id={self.world_id};", transition.DATABASE,
         ) != "1":
             return False
         return self.admin.sql(
-            f"SELECT count(*) FROM cities c JOIN buildings b ON b.city_id=c.id "
+            f"SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM building_queue WHERE id={queue_id}) "
+            f"AND (SELECT count(*) FROM cities c JOIN buildings b ON b.city_id=c.id "
             f"WHERE c.owner_id={self.user_id} AND c.world_id={self.world_id} "
-            "AND b.name='warehouse' AND b.level>0;",
+            f"AND b.name='warehouse' AND b.level={level})=1 THEN 1 ELSE 0 END;",
             transition.DATABASE,
         ) == "1"
 
     def _restrict_after_failure(self):
         failures = []
+        active_error = sys.exc_info()[1]
+        # Fixed labels and exception classes only, never SQL/HTTP arguments.
+        print("release-pair reclosure stage=" + self._reopen_stage
+              + " error_type=" + type(active_error).__name__, file=sys.stderr)
 
-        def attempt(action):
+        def attempt(name, action):
             try:
                 action()
-            except BaseException:
-                failures.append(True)
+            except BaseException as exc:
+                failures.append(name + ":" + type(exc).__name__)
 
-        attempt(self.edge.close)
-        attempt(lambda: self.admin.execute_committed(
+        attempt("edge.close", self.edge.close)
+        attempt("database.limit", lambda: self.admin.execute_committed(
             f'ALTER DATABASE "{transition.DATABASE}" CONNECTION LIMIT 0;'))
-        attempt(lambda: self.admin.execute_committed(
+        attempt("role.nologin", lambda: self.admin.execute_committed(
             f'ALTER ROLE "{transition.APP}" NOLOGIN;'))
-        attempt(lambda: self.admin.execute_committed(
+        attempt("database.terminate", lambda: self.admin.execute_committed(
             f"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
             f"WHERE datname='{transition.DATABASE}' AND pid<>pg_backend_pid();"))
         writers = set(self.previous_pair)
         writers.update((self.candidate_id, self.candidate_worker))
         writers.update(self.candidate_pair)
-        for cid in sorted(writers):
-            if not isinstance(cid, str) or not _CONTAINER_ID.fullmatch(cid):
-                failures.append(True)
-                continue
-            attempt(lambda item=cid: transition.run(["update", "--restart=no", item]))
+        valid_writers = {cid for cid in writers
+                         if isinstance(cid, str) and _CONTAINER_ID.fullmatch(cid)}
+        if writers != valid_writers:
+            failures.append("writer.invalid_identity")
+        for cid in sorted(valid_writers):
+            attempt("writer.disable_restart", lambda item=cid: transition.run(["update", "--restart=no", item]))
+        for cid in sorted(valid_writers):
             try:
                 running = transition._container(cid).get("State", {}).get("Running") is True
-            except BaseException:
-                failures.append(True)
+            except BaseException as exc:
+                failures.append("writer.inspect:" + type(exc).__name__)
                 running = True
             if running:
-                attempt(lambda item=cid: transition.run(["stop", "--time", "10", item]))
-        attempt(self.edge.assert_closed)
-        attempt(self.sql.assert_closed)
-        for cid in sorted(writers):
+                attempt("writer.stop", lambda item=cid: transition.run(["stop", "--time", "10", item]))
+        attempt("edge.verify", self.edge.assert_closed)
+        attempt("database.verify", self.sql.assert_closed)
+        for cid in sorted(valid_writers):
             try:
                 row = transition._container(cid)
                 state = row.get("State", {})
                 if (state.get("Running") is not False
                         or state.get("Status") not in {"created", "exited"}
                         or row.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") != "no"):
-                    failures.append(True)
-            except BaseException:
-                failures.append(True)
+                    failures.append("writer.state")
+            except BaseException as exc:
+                failures.append("writer.verify:" + type(exc).__name__)
         try:
             if (self.admin.sql(
                     f"SELECT datconnlimit FROM pg_database WHERE datname='{transition.DATABASE}';",
@@ -857,9 +886,9 @@ class PairTransitionPort(transition.TransitionPort):
                     or self.admin.sql(
                     f"SELECT rolcanlogin FROM pg_roles WHERE rolname='{transition.APP}';",
                     "postgres") != "f"):
-                failures.append(True)
-        except BaseException:
-            failures.append(True)
+                failures.append("database.attributes")
+        except BaseException as exc:
+            failures.append("database.attributes:" + type(exc).__name__)
         if self.candidate_pair:
             try:
                 if self.candidate_pair_receipt.exists() and hasattr(self, "pair_release_payload"):
@@ -869,14 +898,18 @@ class PairTransitionPort(transition.TransitionPort):
                             or self.pair_release_payload["previous_image_id"]
                             != self.images["previous"]):
                         raise StateError("release pair publication identity changed")
-                    self._require_previous_pair()
-                    self._require_candidate_pair()
-                    self._postcommit_write_proof = _require_retained_writes(
-                        self._postcommit_write_proof, self._candidate_writes_persisted
-                    )
-            except BaseException:
-                failures.append(True)
+            except BaseException as exc:
+                failures.append("publication.verify:" + type(exc).__name__)
+            attempt("previous.inventory", self._require_previous_pair)
+            attempt("candidate.inventory", self._require_candidate_pair)
+            try:
+                self._postcommit_write_proof = _require_retained_writes(
+                    self._postcommit_write_proof, self._candidate_writes_persisted
+                )
+            except BaseException as exc:
+                failures.append("committed.writes:" + type(exc).__name__)
         if failures:
+            print("release-pair reclosure blocked: " + ",".join(failures), file=sys.stderr)
             raise StateError("2+2 release reclosure could not be verified")
         self.evidence.append("release_pair_failure_reclosure_verified",
                              writers=len(writers),
