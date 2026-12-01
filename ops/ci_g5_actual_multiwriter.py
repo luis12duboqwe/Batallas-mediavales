@@ -407,6 +407,21 @@ def cleanup(project, network, ids):
     run(["network", "rm", network])
 
 
+def _fixture_database_args(*, source_restore):
+    # Only the disposable source-restore laboratory suppresses scheduled
+    # autovacuum. The real fence still rejects every remaining session,
+    # including emergency anti-wraparound vacuum and privileged clients.
+    args = ["-e", "POSTGRES_PASSWORD=" + ADMIN_PASSWORD, "postgres:15-alpine"]
+    if source_restore:
+        args += ["-c", "autovacuum=off"]
+    return args
+
+
+def _verify_fixture_autovacuum(admin, *, source_restore):
+    if source_restore and admin.sql("SHOW autovacuum;") != "off":
+        raise StateError("isolated source-restore autovacuum setting not applied")
+
+
 def run_case(workspace, *, in_flight=False, source_restore=False,
              exact_source_recovery=False, exact_recovery_scenario="success"):
     require_hosted()
@@ -489,12 +504,13 @@ def run_case(workspace, *, in_flight=False, source_restore=False,
             creation_pending = False
             return cid
 
-        database = start("database", "database", ["-e", "POSTGRES_PASSWORD=" + ADMIN_PASSWORD,
-                                                   "postgres:15-alpine"])
+        database = start("database", "database",
+                         _fixture_database_args(source_restore=source_restore))
         wait_until(lambda: ready_db(database), "fixture PostgreSQL not ready")
         admin = Admin(database)
         if not admin.sql("SHOW server_version_num;").startswith("15"):
             raise StateError("fixture is not PG15")
+        _verify_fixture_autovacuum(admin, source_restore=source_restore)
         admin.sql(f"CREATE ROLE {APP} LOGIN PASSWORD '{APP_PASSWORD}';")
         admin.sql(f"CREATE DATABASE {DATABASE};")
         maintenance_url = f"postgresql+psycopg://{ADMIN}:{ADMIN_PASSWORD}@{addresses['database']}:5432/{DATABASE}"
