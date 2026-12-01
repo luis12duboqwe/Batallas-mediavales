@@ -98,3 +98,7 @@ CI 46721914288 llegó a la reapertura, pero la excepción genérica de reclosure
 ## Diagnóstico de identidad durante inicio
 
 Validation 46735238769, job 142957201469: candidate-start StateError y candidate.inventory StateError durante reclosure. No se identifica aún la propiedad alterada. Se añade diagnóstico de categorías y nombres de campos permitidos, nunca valores de configuración, argumentos o credenciales. Se preserva la comparación exacta y el cierre. Regresión para evitar filtración de campos no reconocidos. CI nuevo pendiente.
+
+## Política OOM explícita en las imágenes candidatas
+
+Validation 46747013928, job 142999433413: la única divergencia clasificada fue HostConfig.OomKillDisable en las cuatro réplicas. Se fija explícitamente false en creación primaria y secundaria, se exige booleano false antes de publicar recibos y al iniciar, y se mantiene la igualdad de toda la configuración. No se normaliza null ni se admite true. Si el motor no conserva el valor explícito, el ensayo seguirá bloqueado. Cinco casos de regresión. CI pendiente; causa de materialización todavía por confirmar.

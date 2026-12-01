@@ -94,6 +94,15 @@ def _require_retained_writes(previously_verified, probe):
     return previously_verified
 
 
+def _require_explicit_oom_policy(row):
+    # Docker may materialize an unset pointer at first start. Pin the safe
+    # value at creation and require it in the durable receipt. Do not equate
+    # null, absent or true with false.
+    host = row.get("HostConfig")
+    if not isinstance(host, dict) or host.get("OomKillDisable") is not False:
+        raise StateError("explicit candidate OOM policy was not recorded")
+
+
 def _replica_drift(expected, actual):
     """Report fixed field names, never values, credentials or Docker payloads."""
     result = []
@@ -308,7 +317,7 @@ def _pair_container(owner, compose_project, network, service, image, suffix, dat
         "--label", "medievol.g5.edge-fixture=" + owner,
         "--label", "com.docker.compose.project=" + compose_project,
         "--label", "com.docker.compose.service=" + service,
-        "--restart=no",
+        "--restart=no", "--oom-kill-disable=false",
         "-e", "APP_ENV=test",
         "-e", "DATABASE_URL=" + (
             f"postgresql+psycopg://{transition.APP}:{transition.APP_PASSWORD}"
@@ -573,7 +582,7 @@ class PairTransitionPort(transition.TransitionPort):
         return result
 
     def _create_candidate(self, image_id):
-        super()._create_candidate(image_id)
+        super()._create_candidate(image_id, pin_oom_policy=True)
         for service in ("backend", "worker"):
             cid = _pair_container(
                 self.project, self.project + "-candidate", self.project, service, image_id,
@@ -588,6 +597,8 @@ class PairTransitionPort(transition.TransitionPort):
         if len(all_candidate) != 4:
             raise StateError("candidate replica identities are not unique")
         rows = [transition._container(cid) for cid in all_candidate]
+        for row in rows:
+            _require_explicit_oom_policy(row)
         payload = _validate_inventory(
             self.project + "-candidate", image_id, rows, running=False,
         )
@@ -694,6 +705,7 @@ class PairTransitionPort(transition.TransitionPort):
         actual = OriginalContainer.capture(row, self.project + "-candidate", service)
         state = row.get("State", {})
         networks = row.get("NetworkSettings", {}).get("Networks")
+        _require_explicit_oom_policy(row)
         failures = _replica_drift(expected, actual)
         if actual.policy_name != "no" or actual.policy_maximum_retry_count != 0:
             failures.append("restart-policy")

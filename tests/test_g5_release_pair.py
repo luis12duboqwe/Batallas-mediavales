@@ -291,3 +291,23 @@ def test_replica_drift_reports_only_fixed_field_names():
     assert _replica_drift(original, actual) == [
         "config.Env", "config.other", "host_config.NetworkMode"
     ]
+
+
+@pytest.mark.parametrize("value", [None, True, 0, "false"])
+def test_candidate_oom_policy_requires_explicit_false(value):
+    from ops.ci_g5_release_pair import _require_explicit_oom_policy
+    with pytest.raises(StateError, match="OOM policy"):
+        _require_explicit_oom_policy({"HostConfig":{"OomKillDisable": value}})
+    with pytest.raises(StateError, match="OOM policy"):
+        _require_explicit_oom_policy({"HostConfig":{}})
+    _require_explicit_oom_policy({"HostConfig":{"OomKillDisable":False}})
+
+
+def test_secondary_creation_pins_explicit_oom_policy(monkeypatch):
+    from ops import ci_g5_release_pair as pair
+    calls = []
+    monkeypatch.setattr(pair.transition, "run", lambda command: calls.append(command) or "a"*64)
+    assert pair._pair_container("owner","candidate","network","worker",CANDIDATE_IMAGE,
+                                "secondary","10.1.1.2") == "a"*64
+    assert "--oom-kill-disable=false" in calls[0]
+    assert "--restart=no" in calls[0]
