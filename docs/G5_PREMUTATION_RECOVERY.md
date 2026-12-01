@@ -131,3 +131,7 @@ implementan ni otorgan dicha transición.
 ## Revisión del supervisor
 
 Copilot reportó 97 tests unitarios aprobados y un live omitido en dca1071. El mantenedor conserva el sentinel y restablece SIGTERM por defecto en el coordinador hijo para no heredar SIG_IGN. La validación alojada requiere nuevo HEAD; el run previo action_required no acredita la matriz.
+
+## Corrección de inventario de montajes
+
+Job 142280978065: HTTP 200 en activation verificado; la comparación de mounts rechazó el inventario sin distinguir servicio ni orden. Se ordena por destino único y se amplía la identidad (incluye Source, Driver, Mode y Propagation), sin ignorar cambios reales. Regresión orden/deriva/duplicado. CI pendiente; no se atribuye definitivamente la causa a orden hasta repetir.

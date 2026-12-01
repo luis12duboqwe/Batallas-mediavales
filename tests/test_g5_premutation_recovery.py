@@ -262,3 +262,18 @@ def test_hosted_real_2_plus_2_process_death_matrix(tmp_path):
     assert results[0]["admission"] == "measured-open"
     assert all(result["admission"] == "closed" for result in results[1:])
     assert all(result["mutation_entered"] is False for result in results)
+
+
+def test_mount_identity_is_order_independent_but_exact():
+    from copy import deepcopy
+    a = {"Type":"volume","Name":"fixture-volume","Source":"/volumes/fixture",
+         "Destination":"/var/lib/postgresql/data","RW":True,"Driver":"local"}
+    b = {"Type":"bind","Source":"/fixture/config","Destination":"/etc/nginx/config","RW":False}
+    baseline = drill._mount_identity({"Mounts":[a,b]})
+    assert drill._mount_identity({"Mounts":[b,a]}) == baseline
+    for field, changed in [("Name","other"),("Source","/other"),("RW",False)]:
+        altered = deepcopy(a)
+        altered[field] = changed
+        assert drill._mount_identity({"Mounts":[altered,b]}) != baseline
+    with pytest.raises(StateError, match="destinations ambiguous"):
+        drill._mount_identity({"Mounts":[a,dict(a)]})

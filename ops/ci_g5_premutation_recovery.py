@@ -333,6 +333,25 @@ class _LifecyclePort:
         raise StateError("previous-release restore is outside the pre-mutation drill")
 
 
+def _mount_identity(row):
+    """Compare mount identities by destination, not Docker's incidental order."""
+    mounts = row.get("Mounts")
+    if not isinstance(mounts, list):
+        raise StateError("fixture mount inventory unavailable")
+    items = []
+    for mount in mounts:
+        if (not isinstance(mount, dict) or not isinstance(mount.get("Destination"), str)
+                or not mount["Destination"].startswith("/")
+                or not isinstance(mount.get("Type"), str)
+                or type(mount.get("RW")) is not bool):
+            raise StateError("fixture mount inventory ambiguous")
+        items.append({key: mount.get(key) for key in
+                      ("Type", "Name", "Source", "Destination", "RW", "Driver", "Mode", "Propagation")})
+    if len({item["Destination"] for item in items}) != len(items):
+        raise StateError("fixture mount destinations ambiguous")
+    return sorted(items, key=lambda item: item["Destination"])
+
+
 def _child(workspace: str, stage: str) -> int:
     require_hosted()
     # The sentinel ignores SIGTERM to retain group ownership, but the
@@ -360,9 +379,7 @@ def _child(workspace: str, stage: str) -> int:
                 "service": labels.get("com.docker.compose.service"),
                 "image": row.get("Image"),
                 "state": row.get("State", {}).get("Status"),
-                "mounts": [{
-                    key: mount.get(key) for key in ("Type", "Name", "Destination", "RW")
-                } for mount in row.get("Mounts", [])],
+                "mounts": _mount_identity(row),
             }
         data = {
             "version": 1,
@@ -506,11 +523,9 @@ def _verify_case(evidence_path: Path, stage: str) -> dict:
                     or labels.get("medievol.g5.edge-fixture") != project
                     or labels.get("com.docker.compose.service") != original["service"]):
                 raise StateError("database, writer, or image identity changed")
-            mounts = [{
-                key: mount.get(key) for key in ("Type", "Name", "Destination", "RW")
-            } for mount in row.get("Mounts", [])]
+            mounts = _mount_identity(row)
             if mounts != original["mounts"]:
-                raise StateError("disposable database volume identity changed")
+                raise StateError(f"fixture mount identity changed for service {original['service']}")
             states[cid] = row.get("State", {}).get("Status")
             if original["service"] == "database":
                 db_mounts = [
