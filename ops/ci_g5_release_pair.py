@@ -94,13 +94,40 @@ def _require_retained_writes(previously_verified, probe):
     return previously_verified
 
 
+def _oom_policy_state(host):
+    """Classify only this nonsecret field; never print raw Docker payloads."""
+    if not isinstance(host, dict):
+        return "invalid-host-config"
+    if "OomKillDisable" not in host:
+        return "absent"
+    value = host["OomKillDisable"]
+    if value is False:
+        return "false"
+    if value is True:
+        return "true"
+    if value is None:
+        return "null"
+    return "invalid-type"
+
+
 def _require_explicit_oom_policy(row):
-    # Docker may materialize an unset pointer at first start. Pin the safe
-    # value at creation and require it in the durable receipt. Do not equate
-    # null, absent or true with false.
-    host = row.get("HostConfig")
-    if not isinstance(host, dict) or host.get("OomKillDisable") is not False:
-        raise StateError("explicit candidate OOM policy was not recorded")
+    # The raw identity gate remains unchanged. Docker may clear this
+    # pointer when the kernel does not implement OOM-killer disabling.
+    # Observe the exact state before considering any platform-specific
+    # representation contract; null, absent and true are still rejected.
+    observed = _oom_policy_state(row.get("HostConfig"))
+    if observed != "false":
+        raise StateError("explicit candidate OOM policy was not recorded: " + observed)
+
+
+def _log_candidate_oom_transition(originals, rows, cgroup_version):
+    mode = cgroup_version if cgroup_version in {"1", "2"} else "unknown"
+    for cid, original in originals.items():
+        before = _oom_policy_state(json.loads(original.host_config))
+        after = _oom_policy_state(rows[cid].get("HostConfig"))
+        print("candidate OOM policy service=" + original.service
+              + " cgroup_version=" + mode + " before=" + before
+              + " after=" + after, file=sys.stderr)
 
 
 def _replica_drift(expected, actual):
@@ -772,6 +799,19 @@ class PairTransitionPort(transition.TransitionPort):
                 self.candidate_worker: "worker",
                 **self.candidate_pair,
             }
+            # Sample all four exact identities before the strict check can
+            # short-circuit. The Docker engine capability is diagnostic only.
+            try:
+                cgroup_version = transition.run(
+                    ["info", "--format", "{{.CgroupVersion}}"]
+                ).strip()
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                cgroup_version = "unknown"
+            _log_candidate_oom_transition(
+                self.candidate_originals,
+                {cid: transition._container(cid) for cid in services},
+                cgroup_version,
+            )
             if not all(self._candidate_running(cid, service)
                        for cid, service in services.items()):
                 raise StateError("candidate 2+2 replicas failed identity verification")
