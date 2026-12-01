@@ -1,6 +1,7 @@
 """Disposable GitHub-hosted rehearsal of a provenance-bound 2+2 release pair."""
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -118,6 +119,47 @@ def _require_explicit_oom_policy(row):
     observed = _oom_policy_state(row.get("HostConfig"))
     if observed != "false":
         raise StateError("explicit candidate OOM policy was not recorded: " + observed)
+
+
+def _expected_candidate_original(original, status, cgroup_version):
+    """Project the *expected* raw receipt, never normalize the observed row."""
+    host = json.loads(original.host_config)
+    _require_explicit_oom_policy({"HostConfig": host})
+    if cgroup_version not in {"1", "2"} or status not in {"created", "running", "exited"}:
+        raise StateError("unsupported candidate OOM platform or state")
+    if cgroup_version == "2" and status != "created":
+        # Hosted Docker 29.4.2 clears its unsupported OOM-disable pointer
+        # on first start under cgroup v2. Observed on all four replicas.
+        host["OomKillDisable"] = None
+    return replace(original, host_config=json.dumps(
+        host, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ))
+
+
+def _cgroup_version():
+    mode = transition.run(["info", "--format", "{{.CgroupVersion}}"]).strip()
+    if mode not in {"1", "2"}:
+        raise StateError("unsupported candidate cgroup version")
+    return mode
+
+
+def _expected_candidate_inventory(staged, originals, rows, cgroup_version):
+    expected = {"version": staged["version"], "project": staged["project"],
+                "replicas": {cid: dict(entry) for cid, entry in staged["replicas"].items()}}
+    for row in rows:
+        cid = row["Id"]
+        if cid not in originals or cid not in expected["replicas"]:
+            raise StateError("unexpected candidate replica")
+        original = originals[cid]
+        if hashlib.sha256(original.host_config.encode()).hexdigest() != staged["replicas"][cid]["host_config_sha256"]:
+            raise StateError("candidate staged receipt changed")
+        projected = _expected_candidate_original(
+            original, row["State"]["Status"], cgroup_version,
+        )
+        expected["replicas"][cid]["host_config_sha256"] = hashlib.sha256(
+            projected.host_config.encode()
+        ).hexdigest()
+    return expected
 
 
 def _log_candidate_oom_transition(originals, rows, cgroup_version):
@@ -609,6 +651,7 @@ class PairTransitionPort(transition.TransitionPort):
         return result
 
     def _create_candidate(self, image_id):
+        self.candidate_cgroup_version = _cgroup_version()
         super()._create_candidate(image_id, pin_oom_policy=True)
         for service in ("backend", "worker"):
             cid = _pair_container(
@@ -662,10 +705,19 @@ class PairTransitionPort(transition.TransitionPort):
             )
         else:
             raise StateError("candidate 2+2 replicas are in a mixed state")
-        if live != self.candidate_receipt_payload["inventory"]:
+        if _cgroup_version() != self.candidate_cgroup_version:
+            raise StateError("candidate cgroup version changed")
+        projected = _expected_candidate_inventory(
+            self.candidate_receipt_payload["inventory"], self.candidate_originals,
+            rows, self.candidate_cgroup_version,
+        )
+        if live != projected:
             for row in rows:
                 cid = row["Id"]
-                original = self.candidate_originals[cid]
+                original = _expected_candidate_original(
+                    self.candidate_originals[cid], row["State"]["Status"],
+                    self.candidate_cgroup_version,
+                )
                 actual = OriginalContainer.capture(row, self.project + "-candidate",
                                                    original.service)
                 drift = _replica_drift(original, actual)
@@ -703,6 +755,11 @@ class PairTransitionPort(transition.TransitionPort):
             "candidate_replicas": sorted(
                 [self.candidate_id, self.candidate_worker, *self.candidate_pair]
             ),
+            "candidate_cgroup_version": self.candidate_cgroup_version,
+            "candidate_staged_receipt_sha256": hashlib.sha256(json.dumps(
+                self.candidate_receipt_payload, sort_keys=True, separators=(",", ":"),
+                allow_nan=False,
+            ).encode()).hexdigest(),
             "network_id": self.network_id,
             "database": transition.DATABASE,
         }
@@ -720,7 +777,12 @@ class PairTransitionPort(transition.TransitionPort):
                 or payload["candidate_sha"] != identity.candidate_sha
                 or payload["previous_image_id"] != self.images["previous"]
                 or payload["candidate_image_id"] != self.images["candidate"]
-                or payload["network_id"] != self.network_id):
+                or payload["network_id"] != self.network_id
+                or payload["candidate_cgroup_version"] != self.candidate_cgroup_version
+                or payload["candidate_staged_receipt_sha256"] != hashlib.sha256(json.dumps(
+                    self.candidate_receipt_payload, sort_keys=True, separators=(",", ":"),
+                    allow_nan=False,
+                ).encode()).hexdigest()):
             raise StateError("release pair publication identity mismatch")
         _pair_verify(self.candidate_pair_receipt, payload)
         self._require_previous_pair()
@@ -728,12 +790,17 @@ class PairTransitionPort(transition.TransitionPort):
 
     def _candidate_running(self, cid, service):
         row = transition._container(cid)
-        expected = self.candidate_originals[cid]
+        if _cgroup_version() != self.candidate_cgroup_version:
+            raise StateError("candidate cgroup version changed")
+        expected = _expected_candidate_original(
+            self.candidate_originals[cid], "running", self.candidate_cgroup_version,
+        )
         actual = OriginalContainer.capture(row, self.project + "-candidate", service)
         state = row.get("State", {})
         networks = row.get("NetworkSettings", {}).get("Networks")
-        _require_explicit_oom_policy(row)
         failures = _replica_drift(expected, actual)
+        if expected != actual and not failures:
+            failures.append("encoded-configuration")
         if actual.policy_name != "no" or actual.policy_maximum_retry_count != 0:
             failures.append("restart-policy")
         if row.get("HostConfig", {}).get("PortBindings") not in (None, {}):
@@ -799,14 +866,11 @@ class PairTransitionPort(transition.TransitionPort):
                 self.candidate_worker: "worker",
                 **self.candidate_pair,
             }
-            # Sample all four exact identities before the strict check can
-            # short-circuit. The Docker engine capability is diagnostic only.
-            try:
-                cgroup_version = transition.run(
-                    ["info", "--format", "{{.CgroupVersion}}"]
-                ).strip()
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                cgroup_version = "unknown"
+            # Sample all four exact identities before strict checks; the
+            # platform is pinned by the pre-start receipt.
+            cgroup_version = _cgroup_version()
+            if cgroup_version != self.candidate_cgroup_version:
+                raise StateError("candidate cgroup version changed")
             _log_candidate_oom_transition(
                 self.candidate_originals,
                 {cid: transition._container(cid) for cid in services},
