@@ -62,13 +62,9 @@ ln -- "$checksum_tmp" "$checksum"
 checksum_published=1
 sha256sum --check "$checksum"
 
-# Retention applies only to published top-level archives. Other backup
-# invocations remove their private staging directories concurrently; never
-# descend into those directories. Ignore entries disappearing after readdir
-# (including an old archive pruned by another invocation), not other errors.
-find "$BACKUP_DIR" -ignore_readdir_race -maxdepth 1 -type f \
-  \( -name "${POSTGRES_DB}-*.dump" -o -name "${POSTGRES_DB}-*.dump.sha256" \) \
-  -mtime "+$BACKUP_RETENTION_DAYS" -delete
+# Only published files are eligible. Private staging directories can vanish
+# during another backup; filter names before stat rather than walking them.
+python3 ops/prune_postgres_backups.py "$BACKUP_DIR" "$POSTGRES_DB" "$BACKUP_RETENTION_DAYS"
 
 # Deployment callers need the exact archive produced by THIS invocation.
 # Never infer a rollback snapshot from the latest file in BACKUP_DIR:

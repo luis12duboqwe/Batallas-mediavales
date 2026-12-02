@@ -5,6 +5,7 @@ import { chromium } from '@playwright/test';
 // These are CI guardrails, not certification on a physical target device.
 const BASE_URL = process.env.E2E_BASE_URL || 'http://127.0.0.1:4173';
 const MAX_P95_SELECTION_MS = 600;
+const MAX_SINGLE_SELECTION_MS = 1200;
 const MAX_JS_TRANSFER_BYTES = 1500 * 1024;
 const MAX_HEAP_GROWTH_BYTES = 12 * 1024 * 1024;
 
@@ -22,7 +23,18 @@ const context = await browser.newContext({
 const page = await context.newPage();
 const cdp = await context.newCDPSession(page);
 const pageErrors = [];
+let releaseCity;
+const cityGate = new Promise((resolve) => { releaseCity = resolve; });
+let heldCityRequests = 0;
 page.on('pageerror', (error) => pageErrors.push(error.message));
+
+const waitForExperienceReady = async () => {
+  const intro = page.getByTestId('intro-animation');
+  if (await intro.count()) await intro.waitFor({ state: 'detached', timeout: 10000 });
+  const loading = page.getByTestId('loading-screen');
+  await loading.waitFor({ state: 'attached', timeout: 1200 }).catch(() => {});
+  if (await loading.count()) await loading.waitFor({ state: 'detached', timeout: 10000 });
+};
 
 const readHeap = async () => {
   await cdp.send('HeapProfiler.collectGarbage');
@@ -41,27 +53,73 @@ try {
     body: JSON.stringify({ tiles }),
   }));
 
+  // Deterministically delay the real city-list response until the map has
+  // accepted a selection. No synthetic city data or authentication bypass.
+  await page.route((url) => url.pathname.endsWith('/city/'), async (route) => {
+    if (route.request().method() === 'GET') {
+      heldCityRequests += 1;
+      await cityGate;
+    }
+    await route.continue();
+  });
   await page.goto(BASE_URL + '/login', { waitUntil: 'domcontentloaded' });
+  await waitForExperienceReady();
   await page.locator('form input').nth(0).fill('g2_browser');
   await page.locator('form input').nth(1).fill('G2-Browser-Test-2026!');
   await page.locator('form button[type="submit"]').click();
   await page.waitForURL(BASE_URL + '/', { timeout: 20000 });
+  await waitForExperienceReady();
   await page.locator('a[href="/map"]:visible').first().click();
   await page.waitForURL((url) => url.pathname === '/map', { timeout: 15000 });
+  await waitForExperienceReady();
   await page.getByTestId('map-tile--7-7').waitFor({ state: 'visible', timeout: 15000 });
   await page.getByTestId('map-grid-panel').waitFor({ state: 'visible' });
+  await page.locator('[data-testid="map-grid-panel"][aria-busy="false"]')
+    .waitFor({ state: 'visible', timeout: 15000 });
 
   const mapTiles = page.locator('button[data-testid^="map-tile-"]');
   assert.equal(await mapTiles.count(), 225, 'Map must render 225 tiles for radius 7');
   assert.equal(await mapTiles.first().getAttribute('data-testid'), 'map-tile--7-7', 'Top-left tile ordering');
   assert.equal(await mapTiles.last().getAttribute('data-testid'), 'map-tile-7--7', 'Bottom-right tile ordering');
 
-  // Warm up the selection path before measuring allocations/interaction latency.
+  const panel = page.getByTestId('map-grid-panel');
+  assert.equal(await panel.getAttribute('data-city-origin-ready'), 'false',
+    'City hydration must still be delayed during the regression');
+  // Warm up with a real click; the first city response must not erase it.
   await page.getByTestId('map-tile-0-0').click();
-  await page.getByTestId('map-details-panel').getByText('(0, 0)').waitFor();
+  try {
+    await page.getByTestId('map-details-panel').getByText('(0, 0)', { exact: true })
+      .waitFor({ timeout: 15000 });
+    await page.locator('[data-testid="map-tile-0-0"][aria-pressed="true"].ring-2')
+      .waitFor({ state: 'visible', timeout: 15000 });
+  } catch (error) {
+    const state = await page.evaluate(() => ({
+      busy: document.querySelector('[data-testid="map-grid-panel"]')?.getAttribute('aria-busy'),
+      selected: [...document.querySelectorAll('button[data-testid^="map-tile-"][aria-pressed="true"]')]
+        .map((tile) => tile.getAttribute('data-testid')),
+      warmupPresent: Boolean(document.querySelector('[data-testid="map-tile-0-0"]')),
+    }));
+    console.error('G26 warm-up selection evidence:', JSON.stringify(state));
+    throw error;
+  }
+  assert.ok(heldCityRequests > 0, 'The delayed real city request was exercised');
+  releaseCity();
+  await page.locator('[data-testid="map-grid-panel"][data-city-origin-ready="true"][aria-busy="false"]')
+    .waitFor({ state: 'visible', timeout: 20000 });
+  // Let city effects and the next paint opportunity settle, then assert that
+  // the initial user action survived the actual asynchronous response.
+  await page.evaluate(() => new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.getByTestId('map-tile-0-0').getAttribute('aria-pressed'), 'true',
+    'Late city hydration must preserve the selected tile');
+  assert.equal(await page.getByTestId('map-details-panel').getByText('(0, 0)', { exact: true }).count(), 1,
+    'Late city hydration must preserve the selected coordinates');
+  assert.match(await page.getByTestId('map-center').textContent(), /Centro:\s*\(0, 0\)/,
+    'Late city hydration must not recenter after exploration');
+  console.log('G26 delayed real city hydration preserved selection and center');
   const heapBefore = await readHeap();
 
-  const durations = await page.evaluate(async () => {
+  const durations = await page.evaluate(async (maxSelectionMs) => {
     const targets = [...document.querySelectorAll('button[data-testid^="map-tile-"]')];
     const panel = document.querySelector('[data-testid="map-grid-panel"]');
     if (!panel) throw new Error('Map scroll container is missing');
@@ -81,14 +139,30 @@ try {
       if (!visible) throw new Error('Map tile was not visible before the measured click');
       const startedAt = performance.now();
       target.click();
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      if (target.getAttribute('aria-pressed') !== 'true' || !target.classList.contains('ring-2')) {
-        throw new Error('Visible map selection did not render its highlighted state');
+      // React may commit after more than two frames under CPU contention.
+      // Measure the actual highlighted state and a subsequent paint opportunity,
+      // not a fixed number of frames. A missing highlight still fails hard.
+      const selected = () => target.isConnected
+        && target.getAttribute('aria-pressed') === 'true'
+        && target.classList.contains('ring-2');
+      do {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (selected()) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          if (selected()) break;
+        }
+      } while (performance.now() - startedAt < maxSelectionMs);
+      const elapsed = performance.now() - startedAt;
+      if (!selected() || elapsed > maxSelectionMs) {
+        throw new Error('Visible map selection failed: ' + target.dataset.testid
+          + '; elapsed=' + elapsed.toFixed(1) + 'ms; connected=' + target.isConnected
+          + '; pressed=' + target.getAttribute('aria-pressed')
+          + '; highlight=' + target.classList.contains('ring-2'));
       }
-      measurements.push(performance.now() - startedAt);
+      measurements.push(elapsed);
     }
     return measurements;
-  });
+  }, MAX_SINGLE_SELECTION_MS);
 
   const heapAfter = await readHeap();
   const sortedDurations = [...durations].sort((a, b) => a - b);
@@ -106,5 +180,6 @@ try {
     p95.toFixed(1) + 'ms; JS transfer=' + (jsBytes / 1024).toFixed(1) +
     'KiB; post-GC selection heap growth=' + (heapGrowth / 1024 / 1024).toFixed(2) + 'MiB');
 } finally {
+  releaseCity();
   await browser.close();
 }

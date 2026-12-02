@@ -36,6 +36,10 @@ const MapView = () => {
   const mapGridRef = useRef(null);
   const worldId = user?.world_id;
   const loadedWorldRef = useRef(worldId);
+  const originRef = useRef({ worldId, cityKey: null, interacted: false });
+  const markMapInteraction = useCallback(() => {
+    if (originRef.current.worldId === worldId) originRef.current.interacted = true;
+  }, [worldId]);
 
   useEffect(() => {
     let active = true;
@@ -59,18 +63,37 @@ const MapView = () => {
     return () => { active = false; };
   }, [worldId]);
 
-  // A fresh city selection changes the origin. Resource refreshes of the same
-  // city must not snap the player's manually explored map back to home.
+  // Initial city hydration can finish after the player starts exploring.
+  // Do not erase that interaction; actual city/world changes still reset it.
+  const cityId = currentCity?.id;
+  const cityWorldId = currentCity?.world_id;
+  const cityX = currentCity?.x;
+  const cityY = currentCity?.y;
   useEffect(() => {
-    if (!currentCity) return;
-    const x = currentCity.x ?? 0;
-    const y = currentCity.y ?? 0;
+    if (originRef.current.worldId !== worldId) {
+      originRef.current = { worldId, cityKey: null, interacted: false };
+      setCenter({ x: 0, y: 0 });
+      setJumpCoords({ x: 0, y: 0 });
+      setJumpError('');
+      setSelectedTile(null);
+      setFocusedTileKey(null);
+    }
+    if (!cityId || cityWorldId !== worldId) return;
+    const origin = originRef.current;
+    const x = cityX ?? 0;
+    const y = cityY ?? 0;
+    const cityKey = JSON.stringify([cityId, cityWorldId, x, y]);
+    if (origin.cityKey === cityKey) return;
+    const preserveInteraction = origin.cityKey === null && origin.interacted;
+    origin.cityKey = cityKey;
+    if (preserveInteraction) return;
+    origin.interacted = false;
     setCenter((previous) => previous.x === x && previous.y === y ? previous : { x, y });
     setJumpCoords({ x, y });
     setJumpError('');
     setSelectedTile(null);
     setFocusedTileKey(null);
-  }, [currentCity?.id, currentCity?.world_id, currentCity?.x, currentCity?.y]);
+  }, [worldId, cityId, cityWorldId, cityX, cityY]);
 
   useEffect(() => {
     let active = true;
@@ -132,23 +155,29 @@ const MapView = () => {
       setJumpError('Introduce coordenadas X e Y enteras, no negativas y válidas.');
       return;
     }
+    markMapInteraction();
     setJumpError('');
     setCenter((previous) => previous.x === x && previous.y === y ? previous : { x, y });
   };
 
   const handleMove = useCallback((dx, dy) => {
+    markMapInteraction();
     setCenter((previous) => {
       const x = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, previous.x + dx));
       const y = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, previous.y + dy));
       return x === previous.x && y === previous.y ? previous : { x, y };
     });
-  }, []);
+  }, [markMapInteraction]);
 
-  const handleTileSelect = useCallback((tile) => setSelectedTile(tile), []);
+  const handleTileSelect = useCallback((tile) => {
+    markMapInteraction();
+    setSelectedTile(tile);
+  }, [markMapInteraction]);
   const handleTileFocus = useCallback((tile) => {
+    markMapInteraction();
     const key = `${tile.x},${tile.y}`;
     setFocusedTileKey((previous) => previous === key ? previous : key);
-  }, []);
+  }, [markMapInteraction]);
 
   // Only rebuild the grid when tile data changes, not on selection or form edits.
   const mapRows = useMemo(() => {
@@ -213,7 +242,7 @@ const MapView = () => {
       </div>
 
       <div className="flex flex-1 min-w-0 flex-col gap-4 lg:flex-row lg:overflow-hidden">
-        <div className="min-h-[28rem] min-w-0 flex-1 relative bg-gray-900 rounded overflow-auto p-4" data-testid="map-grid-panel" aria-busy={loading}>
+        <div className="min-h-[28rem] min-w-0 flex-1 relative bg-gray-900 rounded overflow-auto p-4" data-testid="map-grid-panel" aria-busy={loading} data-city-origin-ready={Boolean(cityId && cityWorldId === worldId)}>
           {loading && <div className="absolute inset-0 bg-black/50 flex items-center justify-center z-20" role="status">Cargando...</div>}
           {loadError && (
             <div role="alert" data-testid="map-load-error" className="rounded border border-red-700 bg-red-950/60 p-4 text-sm text-red-100">

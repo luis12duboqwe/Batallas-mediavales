@@ -407,8 +407,31 @@ def cleanup(project, network, ids):
     run(["network", "rm", network])
 
 
-def run_case(workspace, *, in_flight=False, source_restore=False):
+def _fixture_database_args(*, source_restore):
+    # Only the disposable source-restore laboratory suppresses scheduled
+    # autovacuum. The real fence still rejects every remaining session,
+    # including emergency anti-wraparound vacuum and privileged clients.
+    args = ["-e", "POSTGRES_PASSWORD=" + ADMIN_PASSWORD, "postgres:15-alpine"]
+    if source_restore:
+        args += ["-c", "autovacuum=off"]
+    return args
+
+
+def _verify_fixture_autovacuum(admin, *, source_restore):
+    if source_restore and admin.sql("SHOW autovacuum;") != "off":
+        raise StateError("isolated source-restore autovacuum setting not applied")
+
+
+def run_case(workspace, *, in_flight=False, source_restore=False,
+             exact_source_recovery=False, exact_recovery_scenario="success"):
     require_hosted()
+    if exact_source_recovery and not source_restore:
+        raise StateError("exact recovery requires the source-restore fixture")
+    if exact_source_recovery and exact_recovery_scenario not in {
+        "success", "restore-transaction-failure", "postcommit-mismatch",
+        "fd-mismatch", "wrong-predicate", "wrong-ddl",
+    }:
+        raise StateError("unsupported exact recovery scenario")
     sha = checkout_sha()
     base = Path(workspace)
     if (not base.is_absolute() or base.resolve() != base or base == ROOT or ROOT in base.parents):
@@ -442,6 +465,7 @@ def run_case(workspace, *, in_flight=False, source_restore=False):
     network_attempted = False
     image_attempted = False
     creation_pending = False
+    preserve_fixture = False
     clean = False
     try:
         image_attempted = True
@@ -480,12 +504,13 @@ def run_case(workspace, *, in_flight=False, source_restore=False):
             creation_pending = False
             return cid
 
-        database = start("database", "database", ["-e", "POSTGRES_PASSWORD=" + ADMIN_PASSWORD,
-                                                   "postgres:15-alpine"])
+        database = start("database", "database",
+                         _fixture_database_args(source_restore=source_restore))
         wait_until(lambda: ready_db(database), "fixture PostgreSQL not ready")
         admin = Admin(database)
         if not admin.sql("SHOW server_version_num;").startswith("15"):
             raise StateError("fixture is not PG15")
+        _verify_fixture_autovacuum(admin, source_restore=source_restore)
         admin.sql(f"CREATE ROLE {APP} LOGIN PASSWORD '{APP_PASSWORD}';")
         admin.sql(f"CREATE DATABASE {DATABASE};")
         maintenance_url = f"postgresql+psycopg://{ADMIN}:{ADMIN_PASSWORD}@{addresses['database']}:5432/{DATABASE}"
@@ -582,8 +607,18 @@ def run_case(workspace, *, in_flight=False, source_restore=False):
             flight.start()
             port.in_flight = flight
         if source_restore:
-            from ops.ci_g5_multiwriter_source_restore import rehearse_source_restore
-            rehearse_source_restore(port, mid, flight)
+            if exact_source_recovery:
+                from ops.ci_g5_exact_source_recovery import rehearse_exact_source_recovery
+                preserve_fixture = True
+                rehearse_exact_source_recovery(
+                    port, mid, flight, scenario=exact_recovery_scenario
+                )
+                preserve_fixture = exact_recovery_scenario in {
+                    "restore-transaction-failure", "postcommit-mismatch", "fd-mismatch",
+                }
+            else:
+                from ops.ci_g5_multiwriter_source_restore import rehearse_source_restore
+                rehearse_source_restore(port, mid, flight)
             if checkout_sha() != sha:
                 raise StateError("checkout changed during source restore")
             return
@@ -693,19 +728,25 @@ def run_case(workspace, *, in_flight=False, source_restore=False):
         try:
             if creation_pending:
                 raise StateError("container creation outcome is uncertain")
-            if network is not None:
+            if preserve_fixture:
+                print(
+                    f"source recovery failed; fixture retained; project={project}; "
+                    f"workspace={root}",
+                    file=sys.stderr,
+                )
+            elif network is not None:
                 cleanup(project, network, ids)
-            elif network_attempted:
+            elif network_attempted and not preserve_fixture:
                 raise StateError("network creation outcome is uncertain")
-            if image is None and image_attempted:
+            if image is None and image_attempted and not preserve_fixture:
                 raise StateError("image build outcome is uncertain")
-            if image is not None:
+            if image is not None and not preserve_fixture:
                 row = image_inspect(tag)
                 if (row.get("Id") != image
                         or row.get("Config", {}).get("Labels", {}).get("medievol.g5.edge-fixture") != project):
                     raise StateError("fixture image tag changed")
                 run(["image", "rm", tag])
-            clean = True
+            clean = not preserve_fixture
         finally:
             if clean:
                 shutil.rmtree(root)
