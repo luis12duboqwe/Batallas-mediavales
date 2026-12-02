@@ -48,7 +48,7 @@ class ObservedSession:
         raise DiagnosticError("observation adapter cannot execute mutations")
 
 
-def require_autovacuum_rejection(observation):
+def require_autovacuum_rejection(observation, expected_pid):
     """Only a real worker with all other gate predicates closed counts."""
     if not isinstance(observation, dict):
         raise DiagnosticError("same-statement observation missing")
@@ -59,17 +59,20 @@ def require_autovacuum_rejection(observation):
             or observation.get("prepared_transaction_count") != 0):
         raise DiagnosticError("rejection not attributable solely to vacuum")
     sessions = observation.get("sessions", [])
-    if (not sessions or observation.get("session_count") != len(sessions)
-            or any(row.get("backend_type") != "autovacuum worker"
-                   or row.get("owner") != "unattributed" for row in sessions)):
+    if (type(expected_pid) is not int or expected_pid <= 0
+            or len(sessions) != 1 or observation.get("session_count") != 1
+            or sessions[0].get("pid") != expected_pid
+            or sessions[0].get("backend_type") != "autovacuum worker"
+            or sessions[0].get("owner") != "unattributed"):
         raise DiagnosticError("real autovacuum-only rejection not observed")
 
 
 def _observe_until(probe, label, *, timeout=90):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if probe():
-            return
+        value = probe()
+        if value:
+            return value
         time.sleep(0.1)
     raise DiagnosticError(label + " not observed before deadline")
 
@@ -128,13 +131,16 @@ def rehearse():
             "ALTER TABLE public.vacuum_probe SET (autovacuum_enabled=true);", DATABASE,
         )
         def real_worker():
-            return admin.sql(
-                "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_stat_progress_vacuum p "
+            value = admin.sql(
+                "SELECT COALESCE(min(p.pid),0) FROM pg_stat_progress_vacuum p "
                 "JOIN pg_stat_activity a ON a.pid=p.pid "
                 f"WHERE p.datname='{DATABASE}' AND p.relid={table_oid} "
-                "AND a.backend_type='autovacuum worker') THEN 1 ELSE 0 END;"
-            ) == "1"
-        _observe_until(real_worker, "real autovacuum worker")
+                "AND a.backend_type='autovacuum worker';"
+            )
+            if not value.isdecimal():
+                raise DiagnosticError("invalid worker identity")
+            return int(value)
+        worker_pid = _observe_until(real_worker, "real autovacuum worker")
         observed = ObservedSession(admin)
         try:
             Pg15PersistentFence(target, observed).assert_closed()
@@ -143,7 +149,7 @@ def rehearse():
                 raise DiagnosticError("unexpected fence error") from None
         else:
             raise DiagnosticError("strict fence accepted active autovacuum")
-        require_autovacuum_rejection(observed.observation)
+        require_autovacuum_rejection(observed.observation, worker_pid)
         # This is a separate diagnostic phase after the synthetic rejection.
         # Wait only for evidence of completed maintenance, never retry the
         # rejected gate or cancel the worker.
