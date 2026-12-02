@@ -374,6 +374,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
@@ -505,6 +508,39 @@ jobs:
           done
           # Expected fault cases retain fenced fixture evidence until runner disposal.
           find "$workspace" -mindepth 1 -maxdepth 1 -type d -print
+
+      - name: Rehearse seven pre-migration coordinator interruption boundaries
+        timeout-minutes: 40
+        env:
+          CI: "true"
+          G5_PREMUTATION_RECOVERY_LIVE: "1"
+        run: |
+          set -euo pipefail
+          docker pull postgres:15-alpine
+          docker pull nginx:1.28-alpine
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-premutation.XXXXXX")"
+          chmod 700 "$workspace"
+          python3 -m ops.ci_g5_premutation_recovery "$workspace"
+          rmdir "$workspace"
+
+      - name: Rehearse immutable historical and candidate release pair
+        timeout-minutes: 30
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          git cat-file -e eafc5bbd5fdc9caad698db48cbb8ad80df942f0e^{commit}
+          docker pull postgres:15-alpine
+          docker pull nginx:1.28-alpine
+          workspace="$(mktemp -d "$RUNNER_TEMP/g5-release-pair.XXXXXX")"
+          chmod 700 "$workspace"
+          for scenario in success replace; do
+            python3 -m ops.ci_g5_release_pair "$scenario" "$workspace"
+          done
+          # The fixture exports sanitized JSONL evidence; preserve it for this runner.
+          find "$workspace" -maxdepth 1 -type f -name 'g5-release-transition-*.jsonl' -print
+          test "$(find "$workspace" -maxdepth 1 -type f -name 'g5-release-transition-*.jsonl' | wc -l)" -eq 2
+
 
   images:
     name: Container images
