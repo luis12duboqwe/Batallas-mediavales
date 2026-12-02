@@ -5,6 +5,7 @@ import { chromium } from '@playwright/test';
 // These are CI guardrails, not certification on a physical target device.
 const BASE_URL = process.env.E2E_BASE_URL || 'http://127.0.0.1:4173';
 const MAX_P95_SELECTION_MS = 600;
+const MAX_SINGLE_SELECTION_MS = 1200;
 const MAX_JS_TRANSFER_BYTES = 1500 * 1024;
 const MAX_HEAP_GROWTH_BYTES = 12 * 1024 * 1024;
 
@@ -46,10 +47,17 @@ try {
   await page.locator('form input').nth(1).fill('G2-Browser-Test-2026!');
   await page.locator('form button[type="submit"]').click();
   await page.waitForURL(BASE_URL + '/', { timeout: 20000 });
+  // The dashboard initially renders level-zero placeholders, while loadCity()
+  // runs asynchronously. Wait for a real constructed building before starting
+  // the steady-state map benchmark; late initial centering clears selection.
+  await page.locator('#main-content').getByText(/^Nivel [1-9]\d*$/).first()
+    .waitFor({ state: 'visible', timeout: 15000 });
   await page.locator('a[href="/map"]:visible').first().click();
   await page.waitForURL((url) => url.pathname === '/map', { timeout: 15000 });
   await page.getByTestId('map-tile--7-7').waitFor({ state: 'visible', timeout: 15000 });
   await page.getByTestId('map-grid-panel').waitFor({ state: 'visible' });
+  await page.locator('[data-testid="map-grid-panel"][aria-busy="false"]')
+    .waitFor({ state: 'visible', timeout: 15000 });
 
   const mapTiles = page.locator('button[data-testid^="map-tile-"]');
   assert.equal(await mapTiles.count(), 225, 'Map must render 225 tiles for radius 7');
@@ -58,10 +66,24 @@ try {
 
   // Warm up the selection path before measuring allocations/interaction latency.
   await page.getByTestId('map-tile-0-0').click();
-  await page.getByTestId('map-details-panel').getByText('(0, 0)').waitFor();
+  try {
+    await page.getByTestId('map-details-panel').getByText('(0, 0)', { exact: true })
+      .waitFor({ timeout: 15000 });
+    await page.locator('[data-testid="map-tile-0-0"][aria-pressed="true"].ring-2')
+      .waitFor({ state: 'visible', timeout: 15000 });
+  } catch (error) {
+    const state = await page.evaluate(() => ({
+      busy: document.querySelector('[data-testid="map-grid-panel"]')?.getAttribute('aria-busy'),
+      selected: [...document.querySelectorAll('button[data-testid^="map-tile-"][aria-pressed="true"]')]
+        .map((tile) => tile.getAttribute('data-testid')),
+      warmupPresent: Boolean(document.querySelector('[data-testid="map-tile-0-0"]')),
+    }));
+    console.error('G26 warm-up selection evidence:', JSON.stringify(state));
+    throw error;
+  }
   const heapBefore = await readHeap();
 
-  const durations = await page.evaluate(async () => {
+  const durations = await page.evaluate(async (maxSelectionMs) => {
     const targets = [...document.querySelectorAll('button[data-testid^="map-tile-"]')];
     const panel = document.querySelector('[data-testid="map-grid-panel"]');
     if (!panel) throw new Error('Map scroll container is missing');
@@ -81,14 +103,30 @@ try {
       if (!visible) throw new Error('Map tile was not visible before the measured click');
       const startedAt = performance.now();
       target.click();
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      if (target.getAttribute('aria-pressed') !== 'true' || !target.classList.contains('ring-2')) {
-        throw new Error('Visible map selection did not render its highlighted state');
+      // React may commit after more than two frames under CPU contention.
+      // Measure the actual highlighted state and a subsequent paint opportunity,
+      // not a fixed number of frames. A missing highlight still fails hard.
+      const selected = () => target.isConnected
+        && target.getAttribute('aria-pressed') === 'true'
+        && target.classList.contains('ring-2');
+      do {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (selected()) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          if (selected()) break;
+        }
+      } while (performance.now() - startedAt < maxSelectionMs);
+      const elapsed = performance.now() - startedAt;
+      if (!selected() || elapsed > maxSelectionMs) {
+        throw new Error('Visible map selection failed: ' + target.dataset.testid
+          + '; elapsed=' + elapsed.toFixed(1) + 'ms; connected=' + target.isConnected
+          + '; pressed=' + target.getAttribute('aria-pressed')
+          + '; highlight=' + target.classList.contains('ring-2'));
       }
-      measurements.push(performance.now() - startedAt);
+      measurements.push(elapsed);
     }
     return measurements;
-  });
+  }, MAX_SINGLE_SELECTION_MS);
 
   const heapAfter = await readHeap();
   const sortedDurations = [...durations].sort((a, b) => a - b);
