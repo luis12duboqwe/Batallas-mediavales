@@ -23,7 +23,18 @@ const context = await browser.newContext({
 const page = await context.newPage();
 const cdp = await context.newCDPSession(page);
 const pageErrors = [];
+let releaseCity;
+const cityGate = new Promise((resolve) => { releaseCity = resolve; });
+let heldCityRequests = 0;
 page.on('pageerror', (error) => pageErrors.push(error.message));
+
+const waitForExperienceReady = async () => {
+  const intro = page.getByTestId('intro-animation');
+  if (await intro.count()) await intro.waitFor({ state: 'detached', timeout: 10000 });
+  const loading = page.getByTestId('loading-screen');
+  await loading.waitFor({ state: 'attached', timeout: 1200 }).catch(() => {});
+  if (await loading.count()) await loading.waitFor({ state: 'detached', timeout: 10000 });
+};
 
 const readHeap = async () => {
   await cdp.send('HeapProfiler.collectGarbage');
@@ -42,18 +53,25 @@ try {
     body: JSON.stringify({ tiles }),
   }));
 
+  // Deterministically delay the real city-list response until the map has
+  // accepted a selection. No synthetic city data or authentication bypass.
+  await page.route((url) => url.pathname.endsWith('/city/'), async (route) => {
+    if (route.request().method() === 'GET') {
+      heldCityRequests += 1;
+      await cityGate;
+    }
+    await route.continue();
+  });
   await page.goto(BASE_URL + '/login', { waitUntil: 'domcontentloaded' });
+  await waitForExperienceReady();
   await page.locator('form input').nth(0).fill('g2_browser');
   await page.locator('form input').nth(1).fill('G2-Browser-Test-2026!');
   await page.locator('form button[type="submit"]').click();
   await page.waitForURL(BASE_URL + '/', { timeout: 20000 });
-  // The dashboard initially renders level-zero placeholders, while loadCity()
-  // runs asynchronously. Wait for a real constructed building before starting
-  // the steady-state map benchmark; late initial centering clears selection.
-  await page.locator('#main-content').getByText(/^Nivel [1-9]\d*$/).first()
-    .waitFor({ state: 'visible', timeout: 15000 });
+  await waitForExperienceReady();
   await page.locator('a[href="/map"]:visible').first().click();
   await page.waitForURL((url) => url.pathname === '/map', { timeout: 15000 });
+  await waitForExperienceReady();
   await page.getByTestId('map-tile--7-7').waitFor({ state: 'visible', timeout: 15000 });
   await page.getByTestId('map-grid-panel').waitFor({ state: 'visible' });
   await page.locator('[data-testid="map-grid-panel"][aria-busy="false"]')
@@ -64,7 +82,10 @@ try {
   assert.equal(await mapTiles.first().getAttribute('data-testid'), 'map-tile--7-7', 'Top-left tile ordering');
   assert.equal(await mapTiles.last().getAttribute('data-testid'), 'map-tile-7--7', 'Bottom-right tile ordering');
 
-  // Warm up the selection path before measuring allocations/interaction latency.
+  const panel = page.getByTestId('map-grid-panel');
+  assert.equal(await panel.getAttribute('data-city-origin-ready'), 'false',
+    'City hydration must still be delayed during the regression');
+  // Warm up with a real click; the first city response must not erase it.
   await page.getByTestId('map-tile-0-0').click();
   try {
     await page.getByTestId('map-details-panel').getByText('(0, 0)', { exact: true })
@@ -81,6 +102,21 @@ try {
     console.error('G26 warm-up selection evidence:', JSON.stringify(state));
     throw error;
   }
+  assert.ok(heldCityRequests > 0, 'The delayed real city request was exercised');
+  releaseCity();
+  await page.locator('[data-testid="map-grid-panel"][data-city-origin-ready="true"][aria-busy="false"]')
+    .waitFor({ state: 'visible', timeout: 20000 });
+  // Let city effects and the next paint opportunity settle, then assert that
+  // the initial user action survived the actual asynchronous response.
+  await page.evaluate(() => new Promise((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.getByTestId('map-tile-0-0').getAttribute('aria-pressed'), 'true',
+    'Late city hydration must preserve the selected tile');
+  assert.equal(await page.getByTestId('map-details-panel').getByText('(0, 0)', { exact: true }).count(), 1,
+    'Late city hydration must preserve the selected coordinates');
+  assert.match(await page.getByTestId('map-center').textContent(), /Centro:\s*\(0, 0\)/,
+    'Late city hydration must not recenter after exploration');
+  console.log('G26 delayed real city hydration preserved selection and center');
   const heapBefore = await readHeap();
 
   const durations = await page.evaluate(async (maxSelectionMs) => {
@@ -144,5 +180,6 @@ try {
     p95.toFixed(1) + 'ms; JS transfer=' + (jsBytes / 1024).toFixed(1) +
     'KiB; post-GC selection heap growth=' + (heapGrowth / 1024 / 1024).toFixed(2) + 'MiB');
 } finally {
+  releaseCity();
   await browser.close();
 }
