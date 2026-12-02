@@ -431,6 +431,11 @@ jobs:
         env:
           CI: "true"
         run: python3 -m ops.ci_g5_session_drain_diagnostics
+      - name: Verify active PG15 autovacuum rejects unchanged strict writer fence
+        timeout-minutes: 6
+        env:
+          CI: "true"
+        run: python3 -m ops.ci_g5_autovacuum_fence
       - name: Rehearse same-source multiwriter rollback with verified FD (partial G5)
         timeout-minutes: 25
         env:
