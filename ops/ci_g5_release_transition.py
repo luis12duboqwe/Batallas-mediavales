@@ -811,7 +811,7 @@ class TransitionPort:
         _require_inventory(self.admin, self.evidence, fenced=True)
         self.evidence.append("migration_and_seed_complete", revision=CANDIDATE)
 
-    def _create_candidate(self, image_id):
+    def _create_candidate(self, image_id, *, pin_oom_policy=False):
         for service, alias, command in (
             ("backend", "candidate-backend", []),
             ("worker", "candidate-worker", ["python", "-m", "app.worker"]),
@@ -824,6 +824,7 @@ class TransitionPort:
                 "--label", "com.docker.compose.project=" + self.project + "-candidate",
                 "--label", "com.docker.compose.service=" + service,
                 "--restart=no",
+                *(["--oom-kill-disable=false"] if pin_oom_policy else []),
                 "-e", "APP_ENV=test",
                 "-e", "DATABASE_URL=" + (
                     f"postgresql+psycopg://{APP}:{APP_PASSWORD}@{self.database_address}:5432/{DATABASE}"
